@@ -243,6 +243,10 @@ const MODULE_COMMITTED_DATASET_OVERRIDES = new Map<
   string,
   { item: DatasetItem; settledAtClock: number }
 >();
+// P0-04 (v5): Maps `datasetId -> settledAtClock` for any PUT whose origin LearnView unmounted before settlement.
+// Cleared ONLY when an authoritative GET initiated AFTER settlement (`clockBeforeGet >= settledAtClock`) returns that ID!
+const MODULE_UNVERIFIED_DATASET_IDS = new Map<string, number>();
+const MOUNTED_LEARN_INSTANCE_IDS = new Set<number>();
 const MODULE_PUT_EVENT_LISTENERS = new Set<(ev: ModuleInPlacePutEvent) => void>();
 const MODULE_PUT_STATE_LISTENERS = new Set<() => void>();
 
@@ -492,7 +496,9 @@ export const LearnView: React.FC<LearnViewProps> = ({
   const initialMountSeed = initialMountBundle.seed;
   const hasInitialActivePut = MODULE_ACTIVE_INPLACE_PUTS.size > 0;
   const initialRequiresServerVerify =
-    hasInitialActivePut || initialMountBundle.fromUnmountedReconcile;
+    hasInitialActivePut ||
+    initialMountBundle.fromUnmountedReconcile ||
+    (initialMountSeed.id !== null && MODULE_UNVERIFIED_DATASET_IDS.has(initialMountSeed.id));
   const [hasModuleActivePut, setHasModuleActivePut] = useState<boolean>(hasInitialActivePut);
   const [unmountedSeedVerifying, setUnmountedSeedVerifying] = useState<boolean>(
     initialRequiresServerVerify
@@ -502,6 +508,16 @@ export const LearnView: React.FC<LearnViewProps> = ({
     unmountedSeedVerifyingRef.current = val;
     setUnmountedSeedVerifying(val);
   }, []);
+  const syncSeedVerifyingForId = useCallback(
+    (targetId: string | null) => {
+      const mustVerify =
+        targetId !== null &&
+        (MODULE_UNVERIFIED_DATASET_IDS.has(targetId) || MODULE_ACTIVE_INPLACE_PUTS.has(targetId));
+      unmountedSeedVerifyingRef.current = mustVerify;
+      setUnmountedSeedVerifying(mustVerify);
+    },
+    []
+  );
   const [dsFormat, setDsFormat] = useState<DatasetFormat>(initialMountSeed.format);
   const [dsName, setDsName] = useState<string>(initialMountSeed.name);
   const [editingId, setEditingId] = useState<string | null>(initialMountSeed.id);
@@ -644,6 +660,20 @@ export const LearnView: React.FC<LearnViewProps> = ({
         moduleLastUnmountedReconcile = null;
       }
 
+      // P0-04 (v5): Clear unverified status ONLY for dataset IDs explicitly returned by a post-settlement GET
+      // (`clockBeforeGet >= settledClock`) with no active PUT in flight!
+      for (const [unverifiedId, settledClock] of Array.from(
+        MODULE_UNVERIFIED_DATASET_IDS.entries()
+      )) {
+        if (
+          clockBeforeGet >= settledClock &&
+          !MODULE_ACTIVE_INPLACE_PUTS.has(unverifiedId) &&
+          items.some((it) => it.id === unverifiedId && it.content_text !== undefined)
+        ) {
+          MODULE_UNVERIFIED_DATASET_IDS.delete(unverifiedId);
+        }
+      }
+
       const merged =
         MODULE_COMMITTED_DATASET_OVERRIDES.size > 0
           ? items.map((item) => {
@@ -662,7 +692,7 @@ export const LearnView: React.FC<LearnViewProps> = ({
       setDatasetsLoadError(null);
 
       // P0-04: Reconcile active editor against authoritative post-settlement server item C,
-      // and unlock `unmountedSeedVerifying` ONLY when `serverItem` for `activeId` is authoritatively retrieved!
+      // and keep `unmountedSeedVerifying` locked if `activeId` is still in `MODULE_UNVERIFIED_DATASET_IDS`!
       const activeId = currentEditingIdRef.current;
       if (activeId === null && MODULE_ACTIVE_INPLACE_PUTS.size === 0) {
         setSeedVerifying(false);
@@ -673,7 +703,11 @@ export const LearnView: React.FC<LearnViewProps> = ({
         !inPlaceDiscardSettlingRef.current
       ) {
         const serverItem = merged.find((it) => it.id === activeId);
-        if (serverItem && serverItem.content_text !== undefined) {
+        if (
+          serverItem &&
+          serverItem.content_text !== undefined &&
+          !MODULE_UNVERIFIED_DATASET_IDS.has(activeId)
+        ) {
           const serverText = serverItem.content_text;
           const cleanSnap = cleanSnapshotRef.current;
           const serverDiffersFromClean =
@@ -725,6 +759,8 @@ export const LearnView: React.FC<LearnViewProps> = ({
             }
           }
           setSeedVerifying(false);
+        } else {
+          syncSeedVerifyingForId(activeId);
         }
       }
     } catch (err) {
@@ -737,7 +773,7 @@ export const LearnView: React.FC<LearnViewProps> = ({
         setDatasetsLoading(false);
       }
     }
-  }, [commitCleanSnapshot, setSeedVerifying]);
+  }, [commitCleanSnapshot, setSeedVerifying, syncSeedVerifyingForId]);
 
   const refreshSavedDatasetsRef = useRef(refreshSavedDatasets);
   refreshSavedDatasetsRef.current = refreshSavedDatasets;
@@ -749,6 +785,8 @@ export const LearnView: React.FC<LearnViewProps> = ({
   // NEW-19, NEW-20, NEW-21 & P0-03: Subscribe ONCE per component mount (`[]` deps!) so language switches (`EN <-> ZH`)
   // NEVER run unmount cleanup or mark an active non-discarded PUT as `discarded`!
   useEffect(() => {
+    const myInstanceId = instanceIdRef.current;
+    MOUNTED_LEARN_INSTANCE_IDS.add(myInstanceId);
     const syncPutFlag = () => {
       const active = MODULE_ACTIVE_INPLACE_PUTS.size > 0;
       setHasModuleActivePut(active);
@@ -889,6 +927,7 @@ export const LearnView: React.FC<LearnViewProps> = ({
     MODULE_PUT_EVENT_LISTENERS.add(handlePutEvent);
 
     return () => {
+      MOUNTED_LEARN_INSTANCE_IDS.delete(myInstanceId);
       MODULE_PUT_STATE_LISTENERS.delete(syncPutFlag);
       MODULE_PUT_EVENT_LISTENERS.delete(handlePutEvent);
       const appShellStillMounted =
@@ -898,6 +937,7 @@ export const LearnView: React.FC<LearnViewProps> = ({
         // Entire <App /> unmounted (test cleanup or full auth sign-out): reset module state for clean isolation!
         MODULE_ACTIVE_INPLACE_PUTS.clear();
         MODULE_COMMITTED_DATASET_OVERRIDES.clear();
+        MODULE_UNVERIFIED_DATASET_IDS.clear();
         moduleLastUnmountedReconcile = null;
       } else {
         // True route unmount away from `/learn` (or standalone LearnView unmount): keep pending PUTs alive & mark discarded!
@@ -937,10 +977,14 @@ export const LearnView: React.FC<LearnViewProps> = ({
       docSwitchEpochRef.current += 1;
       createDiscardEpochRef.current += 1;
       saveReqSeqRef.current += 1;
-      moduleLastUnmountedReconcile = null;
+      if (next.id === null || !MODULE_UNVERIFIED_DATASET_IDS.has(next.id)) {
+        moduleLastUnmountedReconcile = null;
+      }
       staleServerConflictIdRef.current = null;
-      setSeedVerifying(false);
+      currentEditingIdRef.current = next.id;
+      syncSeedVerifyingForId(next.id);
       setInPlaceSettling(false);
+      savingDsRef.current = false;
       setSavingDs(false);
       bumpEditorMutation();
       setEditingId(next.id);
@@ -948,6 +992,7 @@ export const LearnView: React.FC<LearnViewProps> = ({
       setDsFormat(next.format);
       setJsonlText(next.text);
       commitCleanSnapshot({ id: next.id, name: next.name, format: next.format, text: next.text });
+      isEditorDirtyRef.current = false;
       setNumDrafts({});
       setNumErrors({});
       setCardPage(0);
@@ -963,7 +1008,7 @@ export const LearnView: React.FC<LearnViewProps> = ({
         setValidation(validateDatasetLocally(next.format, next.text, lang));
       }
     },
-    [lang, bumpEditorMutation, commitCleanSnapshot, setInPlaceSettling]
+    [lang, bumpEditorMutation, commitCleanSnapshot, setInPlaceSettling, syncSeedVerifyingForId]
   );
 
   const runWithDirtyCheck = (action: () => void) => {
@@ -1053,6 +1098,8 @@ export const LearnView: React.FC<LearnViewProps> = ({
         const fmt = seeded.format || 'alpaca';
         const nm = seeded.name || 'alpaca-starter';
         const sid = seeded.id || null;
+        currentEditingIdRef.current = sid;
+        syncSeedVerifyingForId(sid);
         setEditingId(sid);
         setDsName(nm);
         setDsFormat(fmt);
@@ -1065,6 +1112,8 @@ export const LearnView: React.FC<LearnViewProps> = ({
       } else {
         const localizedStarter = buildStarterJsonl(requestedFormat, requestedLang);
         const nm = `${requestedFormat}-starter`;
+        currentEditingIdRef.current = null;
+        syncSeedVerifyingForId(null);
         setEditingId(null);
         setDsName(nm);
         setDsFormat(requestedFormat);
@@ -1161,7 +1210,9 @@ export const LearnView: React.FC<LearnViewProps> = ({
     const isInPlaceAttempt = Boolean(editingId && !forceCreateCopy);
     if (
       savingDs ||
-      (isInPlaceAttempt && unmountedSeedVerifyingRef.current) ||
+      (isInPlaceAttempt &&
+        (unmountedSeedVerifyingRef.current ||
+          (editingId !== null && MODULE_UNVERIFIED_DATASET_IDS.has(editingId)))) ||
       MODULE_ACTIVE_INPLACE_PUTS.size > 0
     ) {
       return;
@@ -1232,6 +1283,9 @@ export const LearnView: React.FC<LearnViewProps> = ({
             MODULE_ACTIVE_INPLACE_PUTS.delete(targetEditId);
           }
           modulePutSettleClock += 1;
+          if (!MOUNTED_LEARN_INSTANCE_IDS.has(putEntry.originInstanceId)) {
+            MODULE_UNVERIFIED_DATASET_IDS.set(saved.id, modulePutSettleClock);
+          }
           MODULE_COMMITTED_DATASET_OVERRIDES.set(saved.id, {
             item: {
               ...saved,
@@ -1295,9 +1349,12 @@ export const LearnView: React.FC<LearnViewProps> = ({
       let committedValidationGen: number | null = null;
 
       if (canCommitCreated) {
-        moduleLastUnmountedReconcile = null;
+        if (!MODULE_UNVERIFIED_DATASET_IDS.has(saved.id)) {
+          moduleLastUnmountedReconcile = null;
+        }
         staleServerConflictIdRef.current = null;
-        setSeedVerifying(false);
+        currentEditingIdRef.current = saved.id;
+        syncSeedVerifyingForId(saved.id);
         setEditingId(saved.id);
         if (currentDsNameRef.current === rawNameAtSubmit) {
           setDsName(saved.name);
@@ -1364,6 +1421,7 @@ export const LearnView: React.FC<LearnViewProps> = ({
     try {
       await api.deleteDataset(target.id);
       MODULE_COMMITTED_DATASET_OVERRIDES.delete(target.id);
+      MODULE_UNVERIFIED_DATASET_IDS.delete(target.id);
       // Clear editingId & cleanSnapshot.id ONLY AFTER backend confirms deletion!
       if (editingId === target.id) {
         docSwitchEpochRef.current += 1;
@@ -1449,6 +1507,8 @@ export const LearnView: React.FC<LearnViewProps> = ({
           setSavingDs(false);
         }
         const latestClean = cleanSnapshotRef.current;
+        currentEditingIdRef.current = latestClean.id;
+        syncSeedVerifyingForId(latestClean.id);
         if (!unmountedSeedVerifyingRef.current) {
           staleServerConflictIdRef.current = null;
         }
@@ -2344,7 +2404,8 @@ export const LearnView: React.FC<LearnViewProps> = ({
                   loadingStarter ||
                   inPlaceDiscardSettling ||
                   hasModuleActivePut ||
-                  unmountedSeedVerifying
+                  unmountedSeedVerifying ||
+                  (editingId !== null && MODULE_UNVERIFIED_DATASET_IDS.has(editingId))
                 }
                 data-testid="save-dataset-btn"
                 onClick={() => void persistDataset(false)}
@@ -2976,7 +3037,9 @@ export const LearnView: React.FC<LearnViewProps> = ({
           <section className="lab-surface rounded-xl p-4 sm:p-5 space-y-3">
             <div className="flex items-center justify-between gap-2">
               <h2 className="text-sm font-bold text-lab-primary">{t.dsSavedListTitle}</h2>
-              {(datasetsLoadError || unmountedSeedVerifying) && (
+              {(datasetsLoadError ||
+                unmountedSeedVerifying ||
+                (editingId !== null && MODULE_UNVERIFIED_DATASET_IDS.has(editingId))) && (
                 <button
                   type="button"
                   onClick={() => void refreshSavedDatasets()}
