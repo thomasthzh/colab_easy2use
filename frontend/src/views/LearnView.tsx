@@ -491,11 +491,13 @@ export const LearnView: React.FC<LearnViewProps> = ({
   const initialMountBundle = mountBundleRef.current;
   const initialMountSeed = initialMountBundle.seed;
   const hasInitialActivePut = MODULE_ACTIVE_INPLACE_PUTS.size > 0;
+  const initialRequiresServerVerify =
+    hasInitialActivePut || initialMountBundle.fromUnmountedReconcile;
   const [hasModuleActivePut, setHasModuleActivePut] = useState<boolean>(hasInitialActivePut);
   const [unmountedSeedVerifying, setUnmountedSeedVerifying] = useState<boolean>(
-    initialMountBundle.fromUnmountedReconcile
+    initialRequiresServerVerify
   );
-  const unmountedSeedVerifyingRef = useRef<boolean>(initialMountBundle.fromUnmountedReconcile);
+  const unmountedSeedVerifyingRef = useRef<boolean>(initialRequiresServerVerify);
   const setSeedVerifying = useCallback((val: boolean) => {
     unmountedSeedVerifyingRef.current = val;
     setUnmountedSeedVerifying(val);
@@ -785,6 +787,7 @@ export const LearnView: React.FC<LearnViewProps> = ({
         let committedValidationGen: number | null = null;
 
         if (sameDoc) {
+          currentEditingIdRef.current = saved.id;
           setEditingId(saved.id);
           commitCleanSnapshot({
             id: saved.id,
@@ -798,6 +801,7 @@ export const LearnView: React.FC<LearnViewProps> = ({
             validateAbortRef.current?.abort();
             validateAbortRef.current = null;
             committedValidationGen = ++editorGenerationRef.current;
+            isEditorDirtyRef.current = false;
 
             setDsName(saved.name);
             setDsFormat(entry.submittedFormat);
@@ -837,8 +841,15 @@ export const LearnView: React.FC<LearnViewProps> = ({
           }
         }
 
+        // P0-04: On remounted instances (`!isSameInstance`), arm `unmountedSeedVerifying` BEFORE releasing
+        // the active PUT lock so in-place Save remains gated until the post-settlement GET verifies `editingId`!
+        if (!isSameInstance && sameDoc) {
+          setSeedVerifying(true);
+        }
+
         if (MODULE_ACTIVE_INPLACE_PUTS.size === 0) {
           setInPlaceSettling(false);
+          savingDsRef.current = false;
           setSavingDs(false);
         }
 
@@ -2965,7 +2976,7 @@ export const LearnView: React.FC<LearnViewProps> = ({
           <section className="lab-surface rounded-xl p-4 sm:p-5 space-y-3">
             <div className="flex items-center justify-between gap-2">
               <h2 className="text-sm font-bold text-lab-primary">{t.dsSavedListTitle}</h2>
-              {datasetsLoadError && (
+              {(datasetsLoadError || unmountedSeedVerifying) && (
                 <button
                   type="button"
                   onClick={() => void refreshSavedDatasets()}
