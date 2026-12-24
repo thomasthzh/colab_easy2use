@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="zh-CN" class="dark" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="description" content="colab_easy2use — Precision Telemetry Lab & Zero-Waste Colab Compute Cockpit" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <title>colab_easy2use · Precision Telemetry Lab</title>
+    <script>
+      (function () {
+        try {
+          var savedTheme = localStorage.getItem('colab_theme');
+          var theme = savedTheme === 'light' || savedTheme === 'dark' ? savedTheme : 'dark';
+          var root = document.documentElement;
+          root.classList.remove('dark', 'light');
+          root.classList.add(theme);
+          root.setAttribute('data-theme', theme);
+          root.style.colorScheme = theme;
+          var savedLang = localStorage.getItem('colab_lang');
+          if (savedLang === 'en' || savedLang === 'zh') {
+            root.setAttribute('lang', savedLang === 'en' ? 'en' : 'zh-CN');
+          }
+        } catch (err) {
+          document.documentElement.classList.add('dark');
+          document.documentElement.setAttribute('data-theme', 'dark');
+        }
+      })();
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

@@ -1,0 +1,50 @@
+[build-system]
+requires = ["setuptools>=69.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "colab-easy2use"
+version = "1.0.0"
+description = "Self-hosted visual control plane, 0-CU AI learning studio, and Compute Unit juicer for Google Colab."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.30",
+    "pydantic>=2.7",
+    "aiosqlite>=0.20",
+    "httpx>=0.27",
+    "websockets>=15.0,<18.0",
+    "itsdangerous>=2.1",
+    "python-multipart>=0.0.9",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.23",
+    "playwright>=1.45",
+]
+cli = [
+    "google-colab-cli>=0.8.1,<0.9",
+    "keyrings.alt>=5.0,<6.0",
+]
+
+[project.scripts]
+colab-easy2use = "colab_easy2use.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["backend"]
+
+[tool.setuptools.package-data]
+colab_easy2use = ["db/*.sql", "recipes/*.py", "static_dist/**/*", "static_dist/*"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+addopts = "-q --strict-markers"
+markers = [
+    "e2e: real-Chrome Playwright end-to-end tests",
+    "hygiene: open-source privacy and secret-scan tests",
+]

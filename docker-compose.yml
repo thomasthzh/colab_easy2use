@@ -1,0 +1,49 @@
+services:
+  colab-easy2use:
+    build: .
+    image: colab-easy2use:latest
+    container_name: colab-easy2use
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      COLAB_HOST: "0.0.0.0"
+      COLAB_PORT: "8000"
+      COLAB_DATA_DIR: "/data"
+      COLAB_DB_PATH: "/data/colab_easy2use.db"
+      # Persistent headless CLI state & file-keyring backend (override with your preferred keyring backend if desired)
+      COLAB_CONFIG_DIR: "/data/colab-cli"
+      XDG_DATA_HOME: "/data/xdg-data"
+      XDG_CONFIG_HOME: "/data/xdg-config"
+      COLAB_KEYRING_BACKEND: "${COLAB_KEYRING_BACKEND:-keyrings.alt.file.PlaintextKeyring}"
+      PYTHON_KEYRING_BACKEND: "${COLAB_KEYRING_BACKEND:-keyrings.alt.file.PlaintextKeyring}"
+      # Auth modes: none | token | forward_auth | plugin
+      COLAB_AUTH_MODE: "${COLAB_AUTH_MODE:-token}"
+      # Required when COLAB_AUTH_MODE=token (backend fails closed on empty token); leave unset for forward_auth/plugin
+      COLAB_AUTH_TOKEN: "${COLAB_AUTH_TOKEN:-}"
+      COLAB_AUTH_PLUGIN: "${COLAB_AUTH_PLUGIN:-}"
+      COLAB_FORWARD_AUTH_HEADER: "${COLAB_FORWARD_AUTH_HEADER:-X-Forwarded-User}"
+      COLAB_FORWARD_AUTH_ADMIN_USERS: "${COLAB_FORWARD_AUTH_ADMIN_USERS:-}"
+      COLAB_TRUSTED_PROXIES: "${COLAB_TRUSTED_PROXIES:-127.0.0.1/32}"
+      COLAB_ENV: "${COLAB_ENV:-production}"
+      COLAB_COOKIE_SECURE: "${COLAB_COOKIE_SECURE:-1}"
+      # Optional dedicated separate-origin hostname for proxied tools (blocks /api/* on tool host):
+      COLAB_TOOL_PROXY_ORIGIN: "${COLAB_TOOL_PROXY_ORIGIN:-}"
+      # Set to 1 ONLY for zero-CU local simulation; real Colab requires 0
+      COLAB_MOCK_MODE: "${COLAB_MOCK_MODE:-0}"
+      # Optional outbound HTTP proxy for reaching Google APIs
+      COLAB_PROXY: "${COLAB_PROXY:-}"
+      # Optional external Marimo instance port (0 CU local lab)
+      COLAB_MARIMO_PORT: "${COLAB_MARIMO_PORT:-18781}"
+    volumes:
+      - colab_easy2use_data:/data
+      # Dedicated 0700 persistent volumes for google-colab-cli config, headless keyring, and container-scoped SSH keys:
+      - colab_easy2use_cli_state:/data/colab-cli
+      - colab_easy2use_keyring:/data/xdg-data
+      - colab_easy2use_ssh:/home/colabuser/.ssh
+
+volumes:
+  colab_easy2use_data:
+  colab_easy2use_cli_state:
+  colab_easy2use_keyring:
+  colab_easy2use_ssh:
