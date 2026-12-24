@@ -495,6 +495,11 @@ export const LearnView: React.FC<LearnViewProps> = ({
   const [unmountedSeedVerifying, setUnmountedSeedVerifying] = useState<boolean>(
     initialMountBundle.fromUnmountedReconcile
   );
+  const unmountedSeedVerifyingRef = useRef<boolean>(initialMountBundle.fromUnmountedReconcile);
+  const setSeedVerifying = useCallback((val: boolean) => {
+    unmountedSeedVerifyingRef.current = val;
+    setUnmountedSeedVerifying(val);
+  }, []);
   const [dsFormat, setDsFormat] = useState<DatasetFormat>(initialMountSeed.format);
   const [dsName, setDsName] = useState<string>(initialMountSeed.name);
   const [editingId, setEditingId] = useState<string | null>(initialMountSeed.id);
@@ -629,7 +634,10 @@ export const LearnView: React.FC<LearnViewProps> = ({
       if (
         moduleLastUnmountedReconcile &&
         moduleLastUnmountedReconcile.settledAtClock <= clockBeforeGet &&
-        MODULE_ACTIVE_INPLACE_PUTS.size === 0
+        MODULE_ACTIVE_INPLACE_PUTS.size === 0 &&
+        items.some(
+          (it) => it.id === moduleLastUnmountedReconcile?.saved.id && it.content_text !== undefined
+        )
       ) {
         moduleLastUnmountedReconcile = null;
       }
@@ -651,9 +659,12 @@ export const LearnView: React.FC<LearnViewProps> = ({
       setSavedDatasets(merged);
       setDatasetsLoadError(null);
 
-      // P0-04: Reconcile active editor against authoritative post-settlement server item C!
+      // P0-04: Reconcile active editor against authoritative post-settlement server item C,
+      // and unlock `unmountedSeedVerifying` ONLY when `serverItem` for `activeId` is authoritatively retrieved!
       const activeId = currentEditingIdRef.current;
-      if (
+      if (activeId === null && MODULE_ACTIVE_INPLACE_PUTS.size === 0) {
+        setSeedVerifying(false);
+      } else if (
         activeId !== null &&
         MODULE_ACTIVE_INPLACE_PUTS.size === 0 &&
         !savingDsRef.current &&
@@ -711,6 +722,7 @@ export const LearnView: React.FC<LearnViewProps> = ({
               });
             }
           }
+          setSeedVerifying(false);
         }
       }
     } catch (err) {
@@ -721,10 +733,9 @@ export const LearnView: React.FC<LearnViewProps> = ({
     } finally {
       if (reqSeq === datasetsReqSeqRef.current) {
         setDatasetsLoading(false);
-        setUnmountedSeedVerifying(false);
       }
     }
-  }, [commitCleanSnapshot]);
+  }, [commitCleanSnapshot, setSeedVerifying]);
 
   const refreshSavedDatasetsRef = useRef(refreshSavedDatasets);
   refreshSavedDatasetsRef.current = refreshSavedDatasets;
@@ -736,9 +747,6 @@ export const LearnView: React.FC<LearnViewProps> = ({
   // NEW-19, NEW-20, NEW-21 & P0-03: Subscribe ONCE per component mount (`[]` deps!) so language switches (`EN <-> ZH`)
   // NEVER run unmount cleanup or mark an active non-discarded PUT as `discarded`!
   useEffect(() => {
-    if (MODULE_ACTIVE_INPLACE_PUTS.size === 0) {
-      moduleLastUnmountedReconcile = null;
-    }
     const syncPutFlag = () => {
       const active = MODULE_ACTIVE_INPLACE_PUTS.size > 0;
       setHasModuleActivePut(active);
@@ -918,8 +926,9 @@ export const LearnView: React.FC<LearnViewProps> = ({
       docSwitchEpochRef.current += 1;
       createDiscardEpochRef.current += 1;
       saveReqSeqRef.current += 1;
+      moduleLastUnmountedReconcile = null;
       staleServerConflictIdRef.current = null;
-      setUnmountedSeedVerifying(false);
+      setSeedVerifying(false);
       setInPlaceSettling(false);
       setSavingDs(false);
       bumpEditorMutation();
@@ -1016,8 +1025,9 @@ export const LearnView: React.FC<LearnViewProps> = ({
       docSwitchEpochRef.current += 1;
       createDiscardEpochRef.current += 1;
       saveReqSeqRef.current += 1;
+      moduleLastUnmountedReconcile = null;
       staleServerConflictIdRef.current = null;
-      setUnmountedSeedVerifying(false);
+      setSeedVerifying(false);
       setInPlaceSettling(false);
       setSavingDs(false);
       remoteValidationOverrideRef.current = null;
@@ -1065,8 +1075,9 @@ export const LearnView: React.FC<LearnViewProps> = ({
       docSwitchEpochRef.current += 1;
       createDiscardEpochRef.current += 1;
       saveReqSeqRef.current += 1;
+      moduleLastUnmountedReconcile = null;
       staleServerConflictIdRef.current = null;
-      setUnmountedSeedVerifying(false);
+      setSeedVerifying(false);
       setInPlaceSettling(false);
       setSavingDs(false);
       remoteValidationOverrideRef.current = null;
@@ -1136,9 +1147,16 @@ export const LearnView: React.FC<LearnViewProps> = ({
   };
 
   const persistDataset = async (forceCreateCopy: boolean) => {
-    if (savingDs || unmountedSeedVerifying || MODULE_ACTIVE_INPLACE_PUTS.size > 0) return;
+    const isInPlaceAttempt = Boolean(editingId && !forceCreateCopy);
+    if (
+      savingDs ||
+      (isInPlaceAttempt && unmountedSeedVerifyingRef.current) ||
+      MODULE_ACTIVE_INPLACE_PUTS.size > 0
+    ) {
+      return;
+    }
     if (!forceCreateCopy && editingId && staleServerConflictIdRef.current === editingId) {
-      onToastError(t.tabDatasetStudio, t.settingsConflictErr);
+      onToastError(t.tabDatasetStudio, t.dsServerConflictErr);
       return;
     }
     starterAbortRef.current?.abort();
@@ -1266,6 +1284,9 @@ export const LearnView: React.FC<LearnViewProps> = ({
       let committedValidationGen: number | null = null;
 
       if (canCommitCreated) {
+        moduleLastUnmountedReconcile = null;
+        staleServerConflictIdRef.current = null;
+        setSeedVerifying(false);
         setEditingId(saved.id);
         if (currentDsNameRef.current === rawNameAtSubmit) {
           setDsName(saved.name);
@@ -1417,7 +1438,9 @@ export const LearnView: React.FC<LearnViewProps> = ({
           setSavingDs(false);
         }
         const latestClean = cleanSnapshotRef.current;
-        staleServerConflictIdRef.current = null;
+        if (!unmountedSeedVerifyingRef.current) {
+          staleServerConflictIdRef.current = null;
+        }
         setEditingId(latestClean.id);
         setDsName(latestClean.name);
         setDsFormat(latestClean.format);
