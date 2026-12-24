@@ -3468,5 +3468,225 @@ def test_png_plte_compliance_rejects_duplicate_late_excessive_and_out_of_range_i
     assert ok_good is True, f"Valid 1x1 indexed PNG was rejected: {msg_good}"
 
 
+# ---------------------------------------------------------------------------
+# P0-04 Closure: Atomic Dataset Optimistic Concurrency Control (409 dataset_conflict)
+# ---------------------------------------------------------------------------
+
+
+async def test_dataset_occ_matching_preconditions_updates_and_strictly_increments_updated_at(
+    app_context_factory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Matching expected_updated_at & expected_sha256 succeeds and strictly increments updated_at even within 1ms."""
+    import json
+
+    import colab_easy2use.db.repositories as repos_mod
+
+    row_a = json.dumps({"instruction": "Say A", "input": "", "output": "A"})
+    row_b = json.dumps({"instruction": "Say B", "input": "", "output": "B"})
+    row_c = json.dumps({"instruction": "Say C", "input": "", "output": "C"})
+
+    async with app_context_factory() as ctx:
+        create_resp = await ctx.client.post(
+            "/api/v1/datasets",
+            json={"name": "occ_match.jsonl", "format": "alpaca", "content_text": row_a},
+        )
+        assert create_resp.status_code == 201
+        created = create_resp.json()["item"]
+        ds_id = created["id"]
+        frozen_ts = int(created["updated_at"])
+
+        # Freeze wall clock to prove monotonic updated_at increment even within the exact same millisecond.
+        monkeypatch.setattr(repos_mod, "now_ms", lambda: frozen_ts)
+
+        put_b = await ctx.client.put(
+            f"/api/v1/datasets/{ds_id}",
+            json={
+                "name": "occ_match.jsonl",
+                "format": "alpaca",
+                "content_text": row_b,
+                "expected_updated_at": created["updated_at"],
+                "expected_sha256": created["sha256"],
+            },
+        )
+        assert put_b.status_code == 200
+        item_b = put_b.json()["item"]
+        assert item_b["content_text"] == row_b
+        assert item_b["updated_at"] == frozen_ts + 1
+        assert item_b["updated_at"] > created["updated_at"]
+        assert item_b["sha256"] != created["sha256"]
+
+        # Second consecutive update in the exact same frozen millisecond advances updated_at again.
+        put_c = await ctx.client.put(
+            f"/api/v1/datasets/{ds_id}",
+            json={
+                "name": "occ_match.jsonl",
+                "format": "alpaca",
+                "content_text": row_c,
+                "expected_updated_at": item_b["updated_at"],
+                "expected_sha256": item_b["sha256"],
+            },
+        )
+        assert put_c.status_code == 200
+        item_c = put_c.json()["item"]
+        assert item_c["content_text"] == row_c
+        assert item_c["updated_at"] == frozen_ts + 2
+        assert item_c["updated_at"] > item_b["updated_at"]
+
+
+async def test_dataset_occ_stale_preconditions_return_409_and_preserve_server_content(
+    app_context_factory,
+) -> None:
+    """Stale expected_updated_at or stale expected_sha256 returns HTTP 409 dataset_conflict and keeps server row C untouched."""
+    import json
+
+    row_a = json.dumps({"instruction": "Version A", "input": "", "output": "A"})
+    row_b_stale = json.dumps({"instruction": "Stale B", "input": "", "output": "B"})
+    row_c_latest = json.dumps({"instruction": "Authoritative C", "input": "", "output": "C"})
+    row_d_race1 = json.dumps({"instruction": "Race D1", "input": "", "output": "D1"})
+    row_d_race2 = json.dumps({"instruction": "Race D2", "input": "", "output": "D2"})
+
+    async with app_context_factory() as ctx:
+        create_resp = await ctx.client.post(
+            "/api/v1/datasets",
+            json={"name": "occ_conflict.jsonl", "format": "alpaca", "content_text": row_a},
+        )
+        assert create_resp.status_code == 201
+        item_a = create_resp.json()["item"]
+        ds_id = item_a["id"]
+
+        # Advance server state A -> C.
+        put_c = await ctx.client.put(
+            f"/api/v1/datasets/{ds_id}",
+            json={
+                "name": "occ_conflict.jsonl",
+                "format": "alpaca",
+                "content_text": row_c_latest,
+                "expected_updated_at": item_a["updated_at"],
+                "expected_sha256": item_a["sha256"],
+            },
+        )
+        assert put_c.status_code == 200
+        item_c = put_c.json()["item"]
+
+        # 1) Stale expected_updated_at (even with matching sha256) -> 409 dataset_conflict
+        stale_ts_resp = await ctx.client.put(
+            f"/api/v1/datasets/{ds_id}",
+            json={
+                "name": "occ_conflict.jsonl",
+                "format": "alpaca",
+                "content_text": row_b_stale,
+                "expected_updated_at": item_a["updated_at"],
+                "expected_sha256": item_c["sha256"],
+            },
+        )
+        assert stale_ts_resp.status_code == 409
+        err_ts = stale_ts_resp.json()["error"]
+        assert err_ts["code"] == "dataset_conflict"
+        assert err_ts["details"]["current"]["id"] == ds_id
+        assert err_ts["details"]["current"]["content_text"] == row_c_latest
+        assert err_ts["details"]["current"]["updated_at"] == item_c["updated_at"]
+        assert err_ts["details"]["current"]["sha256"] == item_c["sha256"]
+
+        # 2) Stale expected_sha256 (even with matching updated_at) -> 409 dataset_conflict
+        stale_sha_resp = await ctx.client.put(
+            f"/api/v1/datasets/{ds_id}",
+            json={
+                "name": "occ_conflict.jsonl",
+                "format": "alpaca",
+                "content_text": row_b_stale,
+                "expected_updated_at": item_c["updated_at"],
+                "expected_sha256": item_a["sha256"],
+            },
+        )
+        assert stale_sha_resp.status_code == 409
+        err_sha = stale_sha_resp.json()["error"]
+        assert err_sha["code"] == "dataset_conflict"
+        assert err_sha["details"]["current"]["content_text"] == row_c_latest
+
+        # Verify authoritative server row C remained untouched.
+        list_resp = await ctx.client.get("/api/v1/datasets")
+        assert list_resp.status_code == 200
+        stored = next(item for item in list_resp.json()["items"] if item["id"] == ds_id)
+        assert stored["content_text"] == row_c_latest
+        assert stored["updated_at"] == item_c["updated_at"]
+        assert stored["sha256"] == item_c["sha256"]
+
+        # 3) Concurrent racing writers sharing C's preconditions: exactly one 200 and one 409.
+        r1, r2 = await asyncio.gather(
+            ctx.client.put(
+                f"/api/v1/datasets/{ds_id}",
+                json={
+                    "name": "occ_conflict.jsonl",
+                    "format": "alpaca",
+                    "content_text": row_d_race1,
+                    "expected_updated_at": item_c["updated_at"],
+                    "expected_sha256": item_c["sha256"],
+                },
+            ),
+            ctx.client.put(
+                f"/api/v1/datasets/{ds_id}",
+                json={
+                    "name": "occ_conflict.jsonl",
+                    "format": "alpaca",
+                    "content_text": row_d_race2,
+                    "expected_updated_at": item_c["updated_at"],
+                    "expected_sha256": item_c["sha256"],
+                },
+            ),
+        )
+        statuses = sorted([r1.status_code, r2.status_code])
+        assert statuses == [200, 409]
+        loser = r1 if r1.status_code == 409 else r2
+        winner = r1 if r1.status_code == 200 else r2
+        assert loser.json()["error"]["code"] == "dataset_conflict"
+        assert loser.json()["error"]["details"]["current"]["sha256"] == winner.json()["item"]["sha256"]
+
+
+async def test_dataset_occ_omitting_preconditions_remains_backward_compatible(
+    app_context_factory,
+) -> None:
+    """Omitting expected_updated_at and expected_sha256 (or passing null) preserves backward-compatible updates."""
+    import json
+
+    row_a = json.dumps({"instruction": "Legacy A", "input": "", "output": "A"})
+    row_b = json.dumps({"instruction": "Legacy B", "input": "", "output": "B"})
+    row_c = json.dumps({"instruction": "Legacy C", "input": "", "output": "C"})
+
+    async with app_context_factory() as ctx:
+        create_resp = await ctx.client.post(
+            "/api/v1/datasets",
+            json={"name": "occ_legacy.jsonl", "format": "alpaca", "content_text": row_a},
+        )
+        assert create_resp.status_code == 201
+        item_a = create_resp.json()["item"]
+        ds_id = item_a["id"]
+
+        # Update without OCC fields succeeds and still strictly advances updated_at.
+        put_b = await ctx.client.put(
+            f"/api/v1/datasets/{ds_id}",
+            json={"name": "occ_legacy.jsonl", "format": "alpaca", "content_text": row_b},
+        )
+        assert put_b.status_code == 200
+        item_b = put_b.json()["item"]
+        assert item_b["content_text"] == row_b
+        assert item_b["updated_at"] > item_a["updated_at"]
+
+        # Explicit nulls for both optional preconditions also succeed.
+        put_c = await ctx.client.put(
+            f"/api/v1/datasets/{ds_id}",
+            json={
+                "content_text": row_c,
+                "expected_updated_at": None,
+                "expected_sha256": None,
+            },
+        )
+        assert put_c.status_code == 200
+        item_c = put_c.json()["item"]
+        assert item_c["content_text"] == row_c
+        assert item_c["updated_at"] > item_b["updated_at"]
+
+
+
 
 

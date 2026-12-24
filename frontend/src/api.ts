@@ -619,6 +619,7 @@ export function normalizeDatasetItem(raw: unknown): DatasetItem {
     validation_errors,
     created_at: (r.created_at as string | number | undefined) ?? Date.now(),
     updated_at: (r.updated_at as string | number | undefined) ?? Date.now(),
+    server_updated_at: asNullableNumber(r.updated_at),
   };
 }
 
@@ -898,13 +899,34 @@ export const api = {
 
   async updateDataset(
     datasetId: string,
-    payload: { name: string; format: DatasetFormat; content_text: string }
+    payload: {
+      name: string;
+      format: DatasetFormat;
+      content_text: string;
+      expected_updated_at?: number | null;
+      expected_sha256?: string | null;
+    }
   ): Promise<DatasetItem> {
+    const bodyObj: Record<string, unknown> = {
+      name: payload.name,
+      format: payload.format,
+      content_text: payload.content_text,
+    };
+    if (
+      typeof payload.expected_updated_at === 'number' &&
+      Number.isFinite(payload.expected_updated_at) &&
+      payload.expected_updated_at >= 0
+    ) {
+      bodyObj.expected_updated_at = Math.trunc(payload.expected_updated_at);
+    }
+    if (typeof payload.expected_sha256 === 'string' && payload.expected_sha256.trim().length > 0) {
+      bodyObj.expected_sha256 = payload.expected_sha256.trim();
+    }
     const res = await apiRequest<Record<string, unknown>>(
       `/api/v1/datasets/${encodeURIComponent(datasetId)}`,
       {
         method: 'PUT',
-        body: JSON.stringify(payload),
+        body: JSON.stringify(bodyObj),
       }
     );
     return normalizeDatasetItem(res.item ?? res);

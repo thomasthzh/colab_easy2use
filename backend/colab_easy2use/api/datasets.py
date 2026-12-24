@@ -8,6 +8,7 @@ from fastapi.responses import Response
 
 from ..auth.base import Principal
 from ..auth.middleware import make_error_response
+from ..db.repositories import DatasetConflictError
 from .schemas import DatasetCreateRequest, DatasetUpdateRequest, DatasetValidateRequest
 
 router = APIRouter(prefix="/api/v1/datasets", tags=["datasets"])
@@ -116,12 +117,29 @@ async def update_dataset(
             name=payload.name,
             fmt=payload.format,
             content_text=payload.content_text,
+            expected_updated_at=payload.expected_updated_at,
+            expected_sha256=payload.expected_sha256,
+        )
+    except DatasetConflictError as exc:
+        return make_error_response(
+            status_code=409,
+            code="dataset_conflict",
+            message="Dataset was modified concurrently; refresh before saving",
+            request_id=request_id,
+            details={"current": exc.current},
         )
     except ValueError as exc:
         return make_error_response(
             status_code=400,
             code="invalid_dataset",
             message=str(exc),
+            request_id=request_id,
+        )
+    if updated is None:
+        return make_error_response(
+            status_code=404,
+            code="dataset_not_found",
+            message=f"Dataset '{dataset_id}' not found",
             request_id=request_id,
         )
     return {"item": updated}

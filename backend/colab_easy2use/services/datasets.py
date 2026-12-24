@@ -252,6 +252,8 @@ class DatasetService:
         name: str | None = None,
         fmt: str | None = None,
         content_text: str | None = None,
+        expected_updated_at: int | None = None,
+        expected_sha256: str | None = None,
     ) -> dict[str, Any] | None:
         existing = await self.repos.datasets.get(dataset_id)
         if existing is None:
@@ -281,6 +283,8 @@ class DatasetService:
                 "content_text": target_content,
                 "validation_errors": report["errors"],
             },
+            expected_updated_at=expected_updated_at,
+            expected_sha256=expected_sha256,
         )
         if updated is not None:
             owner = str(existing.get("owner") or "local")

@@ -16,7 +16,13 @@ import {
   Sparkles,
   Trash2,
 } from 'lucide-react';
-import { api, triggerBlobDownload, triggerDownloadFromEndpoint } from '../api';
+import {
+  api,
+  ApiClientError,
+  normalizeDatasetItem,
+  triggerBlobDownload,
+  triggerDownloadFromEndpoint,
+} from '../api';
 import { Modal } from '../components/Modal';
 import type { TranslationDict } from '../i18n';
 import {
@@ -208,6 +214,8 @@ interface CleanDatasetSnapshot {
   name: string;
   format: DatasetFormat;
   text: string;
+  updatedAt?: number | null;
+  sha256?: string | null;
 }
 
 // NEW-19: Module-level pending in-place PUT registry surviving `/learn` route unmount & remount!
@@ -267,6 +275,32 @@ function buildRemoteValidationResult(
       message: localizeRemoteValidationMessage(e.message, e.line, activeLang),
     })),
   };
+}
+
+function extractDatasetUpdatedAt(
+  item: Partial<Pick<DatasetItem, 'updated_at' | 'server_updated_at'>> | null | undefined
+): number | null {
+  if (!item) return null;
+  if (item.server_updated_at !== undefined) {
+    return typeof item.server_updated_at === 'number' &&
+      Number.isFinite(item.server_updated_at) &&
+      item.server_updated_at >= 0
+      ? Math.trunc(item.server_updated_at)
+      : null;
+  }
+  return typeof item.updated_at === 'number' &&
+    Number.isFinite(item.updated_at) &&
+    item.updated_at >= 0
+    ? Math.trunc(item.updated_at)
+    : null;
+}
+
+function extractDatasetSha256(
+  item: Partial<Pick<DatasetItem, 'sha256'>> | null | undefined
+): string | null {
+  if (!item || typeof item.sha256 !== 'string') return null;
+  const trimmed = item.sha256.trim();
+  return trimmed.length > 0 ? trimmed : null;
 }
 
 function getFirstActiveModulePut(): ModulePendingInPlacePut | null {
@@ -474,6 +508,8 @@ export const LearnView: React.FC<LearnViewProps> = ({
           name: committed.saved.name,
           format: committed.format,
           text: committed.text,
+          updatedAt: extractDatasetUpdatedAt(committed.saved),
+          sha256: extractDatasetSha256(committed.saved),
         },
         remoteOverride: buildRemoteValidationResult(committed.saved, lang),
         fromUnmountedReconcile: true,
@@ -546,6 +582,18 @@ export const LearnView: React.FC<LearnViewProps> = ({
     validateDatasetLocally(initialMountSeed.format, initialMountSeed.text, lang)
   );
   const [savedDatasets, setSavedDatasets] = useState<DatasetItem[]>([]);
+  const savedDatasetsRef = useRef<DatasetItem[]>([]);
+  const commitSavedDatasets = useCallback(
+    (nextOrUpdater: DatasetItem[] | ((prev: DatasetItem[]) => DatasetItem[])) => {
+      const resolved =
+        typeof nextOrUpdater === 'function'
+          ? nextOrUpdater(savedDatasetsRef.current)
+          : nextOrUpdater;
+      savedDatasetsRef.current = resolved;
+      setSavedDatasets(resolved);
+    },
+    []
+  );
   const [datasetsLoading, setDatasetsLoading] = useState<boolean>(true);
   const [datasetsLoadError, setDatasetsLoadError] = useState<string | null>(null);
   const [savingDs, setSavingDs] = useState<boolean>(hasInitialActivePut);
@@ -647,7 +695,13 @@ export const LearnView: React.FC<LearnViewProps> = ({
     const clockBeforeGet = modulePutSettleClock;
     try {
       const items = await api.getDatasets();
-      if (reqSeq !== datasetsReqSeqRef.current) return;
+      // Repro B: Abort immediately if this LearnView instance unmounted or a newer GET superseded this one!
+      if (
+        !MOUNTED_LEARN_INSTANCE_IDS.has(instanceIdRef.current) ||
+        reqSeq !== datasetsReqSeqRef.current
+      ) {
+        return;
+      }
 
       if (
         moduleLastUnmountedReconcile &&
@@ -660,12 +714,20 @@ export const LearnView: React.FC<LearnViewProps> = ({
         moduleLastUnmountedReconcile = null;
       }
 
-      // P0-04 (v5): Clear unverified status ONLY for dataset IDs explicitly returned by a post-settlement GET
-      // (`clockBeforeGet >= settledClock`) with no active PUT in flight!
+      const activeId = currentEditingIdRef.current;
+      const activeCanReconcileNow =
+        MODULE_ACTIVE_INPLACE_PUTS.size === 0 &&
+        !savingDsRef.current &&
+        !inPlaceDiscardSettlingRef.current;
+
+      // P0-04: Clear unverified status ONLY for dataset IDs explicitly returned by a post-settlement GET
+      // (`clockBeforeGet >= settledClock`) on a live mounted instance (and if active in editor, when reconcilable)!
       for (const [unverifiedId, settledClock] of Array.from(
         MODULE_UNVERIFIED_DATASET_IDS.entries()
       )) {
+        const canReleaseThisId = unverifiedId !== activeId || activeCanReconcileNow;
         if (
+          canReleaseThisId &&
           clockBeforeGet >= settledClock &&
           !MODULE_ACTIVE_INPLACE_PUTS.has(unverifiedId) &&
           items.some((it) => it.id === unverifiedId && it.content_text !== undefined)
@@ -688,20 +750,14 @@ export const LearnView: React.FC<LearnViewProps> = ({
               return item;
             })
           : items;
-      setSavedDatasets(merged);
+      commitSavedDatasets(merged);
       setDatasetsLoadError(null);
 
       // P0-04: Reconcile active editor against authoritative post-settlement server item C,
       // and keep `unmountedSeedVerifying` locked if `activeId` is still in `MODULE_UNVERIFIED_DATASET_IDS`!
-      const activeId = currentEditingIdRef.current;
       if (activeId === null && MODULE_ACTIVE_INPLACE_PUTS.size === 0) {
         setSeedVerifying(false);
-      } else if (
-        activeId !== null &&
-        MODULE_ACTIVE_INPLACE_PUTS.size === 0 &&
-        !savingDsRef.current &&
-        !inPlaceDiscardSettlingRef.current
-      ) {
+      } else if (activeId !== null && activeCanReconcileNow) {
         const serverItem = merged.find((it) => it.id === activeId);
         if (
           serverItem &&
@@ -709,6 +765,8 @@ export const LearnView: React.FC<LearnViewProps> = ({
           !MODULE_UNVERIFIED_DATASET_IDS.has(activeId)
         ) {
           const serverText = serverItem.content_text;
+          const serverUpdatedAt = extractDatasetUpdatedAt(serverItem);
+          const serverSha256 = extractDatasetSha256(serverItem);
           const cleanSnap = cleanSnapshotRef.current;
           const serverDiffersFromClean =
             cleanSnap.id === activeId &&
@@ -731,6 +789,8 @@ export const LearnView: React.FC<LearnViewProps> = ({
                 name: serverItem.name,
                 format: serverItem.format,
                 text: serverText,
+                updatedAt: serverUpdatedAt,
+                sha256: serverSha256,
               });
               setNumDrafts({});
               setNumErrors({});
@@ -755,8 +815,20 @@ export const LearnView: React.FC<LearnViewProps> = ({
                 name: serverItem.name,
                 format: serverItem.format,
                 text: serverText,
+                updatedAt: serverUpdatedAt,
+                sha256: serverSha256,
               });
             }
+          } else if (
+            cleanSnap.id === activeId &&
+            (serverUpdatedAt !== (cleanSnap.updatedAt ?? null) ||
+              serverSha256 !== (cleanSnap.sha256 ?? null))
+          ) {
+            commitCleanSnapshot({
+              ...cleanSnap,
+              updatedAt: serverUpdatedAt,
+              sha256: serverSha256,
+            });
           }
           setSeedVerifying(false);
         } else {
@@ -764,26 +836,30 @@ export const LearnView: React.FC<LearnViewProps> = ({
         }
       }
     } catch (err) {
-      if (reqSeq !== datasetsReqSeqRef.current) return;
+      if (
+        !MOUNTED_LEARN_INSTANCE_IDS.has(instanceIdRef.current) ||
+        reqSeq !== datasetsReqSeqRef.current
+      ) {
+        return;
+      }
       setDatasetsLoadError(
         err instanceof Error ? err.message : currentT.current.dsLoadErrorText
       );
     } finally {
-      if (reqSeq === datasetsReqSeqRef.current) {
+      if (
+        MOUNTED_LEARN_INSTANCE_IDS.has(instanceIdRef.current) &&
+        reqSeq === datasetsReqSeqRef.current
+      ) {
         setDatasetsLoading(false);
       }
     }
-  }, [commitCleanSnapshot, setSeedVerifying, syncSeedVerifyingForId]);
+  }, [commitCleanSnapshot, commitSavedDatasets, setSeedVerifying, syncSeedVerifyingForId]);
 
   const refreshSavedDatasetsRef = useRef(refreshSavedDatasets);
   refreshSavedDatasetsRef.current = refreshSavedDatasets;
 
-  useEffect(() => {
-    void refreshSavedDatasets();
-  }, [refreshSavedDatasets]);
-
-  // NEW-19, NEW-20, NEW-21 & P0-03: Subscribe ONCE per component mount (`[]` deps!) so language switches (`EN <-> ZH`)
-  // NEVER run unmount cleanup or mark an active non-discarded PUT as `discarded`!
+  // NEW-19, NEW-20, NEW-21, P0-03 & Repro B: Register mounted instance ID BEFORE firing initial `refreshSavedDatasets()`,
+  // and subscribe ONCE per component mount (`[]` deps!) so language switches (`EN <-> ZH`) NEVER run unmount cleanup!
   useEffect(() => {
     const myInstanceId = instanceIdRef.current;
     MOUNTED_LEARN_INSTANCE_IDS.add(myInstanceId);
@@ -807,8 +883,8 @@ export const LearnView: React.FC<LearnViewProps> = ({
         const activeLang = currentLangRef.current;
         const remoteValidationObj = buildRemoteValidationResult(saved, activeLang);
 
-        // Immediately patch `savedDatasets` in memory so `Load in Editor` never sees pre-PUT stale content_text!
-        setSavedDatasets((prev) =>
+        // Immediately patch `savedDatasets` & `savedDatasetsRef` in memory!
+        commitSavedDatasets((prev) =>
           prev.map((item) =>
             item.id === saved.id
               ? {
@@ -832,6 +908,8 @@ export const LearnView: React.FC<LearnViewProps> = ({
             name: saved.name,
             format: entry.submittedFormat,
             text: entry.submittedText,
+            updatedAt: extractDatasetUpdatedAt(saved),
+            sha256: extractDatasetSha256(saved),
           });
 
           if (shouldReconcileFullEditor) {
@@ -893,7 +971,7 @@ export const LearnView: React.FC<LearnViewProps> = ({
 
         // Refresh saved datasets list asynchronously; NEW-21: NEVER overwrite validation if editorGenerationRef moved on!
         void refreshSavedDatasetsRef.current().then(() => {
-          if (!sameDoc) return;
+          if (!MOUNTED_LEARN_INSTANCE_IDS.has(instanceIdRef.current) || !sameDoc) return;
           if (remoteValidationObj) {
             if (
               committedValidationGen !== null &&
@@ -912,9 +990,46 @@ export const LearnView: React.FC<LearnViewProps> = ({
       } else {
         if (MODULE_ACTIVE_INPLACE_PUTS.size === 0) {
           setInPlaceSettling(false);
+          savingDsRef.current = false;
           setSavingDs(false);
         }
-        if (sameDoc) {
+        const isConflict409 =
+          (ev.error instanceof ApiClientError && ev.error.status === 409) ||
+          (typeof ev.error === 'object' &&
+            ev.error !== null &&
+            ((ev.error as { status?: unknown }).status === 409 ||
+              (ev.error as { code?: unknown }).code === 'dataset_conflict'));
+        if (isConflict409) {
+          if (sameDoc) {
+            staleServerConflictIdRef.current = entry.datasetId;
+            if (
+              ev.error instanceof ApiClientError &&
+              ev.error.details &&
+              typeof ev.error.details.current === 'object' &&
+              ev.error.details.current !== null
+            ) {
+              const currentSrv = normalizeDatasetItem(ev.error.details.current);
+              commitSavedDatasets((prev) =>
+                prev.map((it) => (it.id === currentSrv.id ? currentSrv : it))
+              );
+              if (currentSrv.content_text !== undefined) {
+                commitCleanSnapshot({
+                  id: currentSrv.id,
+                  name: currentSrv.name,
+                  format: currentSrv.format,
+                  text: currentSrv.content_text,
+                  updatedAt: extractDatasetUpdatedAt(currentSrv),
+                  sha256: extractDatasetSha256(currentSrv),
+                });
+              }
+            }
+            toastErrorRef.current(
+              currentT.current.tabDatasetStudio,
+              currentT.current.dsServerConflictErr
+            );
+          }
+          void refreshSavedDatasetsRef.current();
+        } else if (sameDoc) {
           toastErrorRef.current(
             currentT.current.tabDatasetStudio,
             ev.error instanceof Error ? ev.error.message : undefined
@@ -928,6 +1043,7 @@ export const LearnView: React.FC<LearnViewProps> = ({
 
     return () => {
       MOUNTED_LEARN_INSTANCE_IDS.delete(myInstanceId);
+      datasetsReqSeqRef.current += 1;
       MODULE_PUT_STATE_LISTENERS.delete(syncPutFlag);
       MODULE_PUT_EVENT_LISTENERS.delete(handlePutEvent);
       const appShellStillMounted =
@@ -947,6 +1063,10 @@ export const LearnView: React.FC<LearnViewProps> = ({
       }
     };
   }, []);
+
+  useEffect(() => {
+    void refreshSavedDatasets();
+  }, [refreshSavedDatasets]);
 
   useEffect(() => {
     const override = remoteValidationOverrideRef.current;
@@ -971,6 +1091,8 @@ export const LearnView: React.FC<LearnViewProps> = ({
       name: string;
       format: DatasetFormat;
       text: string;
+      updatedAt?: number | null;
+      sha256?: string | null;
       remoteOverride?: DatasetValidationResult | null;
     }) => {
       if (MODULE_ACTIVE_INPLACE_PUTS.size > 0) return;
@@ -991,7 +1113,14 @@ export const LearnView: React.FC<LearnViewProps> = ({
       setDsName(next.name);
       setDsFormat(next.format);
       setJsonlText(next.text);
-      commitCleanSnapshot({ id: next.id, name: next.name, format: next.format, text: next.text });
+      commitCleanSnapshot({
+        id: next.id,
+        name: next.name,
+        format: next.format,
+        text: next.text,
+        updatedAt: next.updatedAt ?? null,
+        sha256: next.sha256 ?? null,
+      });
       isEditorDirtyRef.current = false;
       setNumDrafts({});
       setNumErrors({});
@@ -1104,7 +1233,14 @@ export const LearnView: React.FC<LearnViewProps> = ({
         setDsName(nm);
         setDsFormat(fmt);
         setJsonlText(seeded.content_text);
-        commitCleanSnapshot({ id: sid, name: nm, format: fmt, text: seeded.content_text });
+        commitCleanSnapshot({
+          id: sid,
+          name: nm,
+          format: fmt,
+          text: seeded.content_text,
+          updatedAt: extractDatasetUpdatedAt(seeded),
+          sha256: extractDatasetSha256(seeded),
+        });
         setNumDrafts({});
         setNumErrors({});
         setCardPage(0);
@@ -1253,8 +1389,20 @@ export const LearnView: React.FC<LearnViewProps> = ({
 
     setSavingDs(true);
 
-    // NEW-19: Execute in-place PUTs via the module-level registry so route unmount/remount preserves the lock & reconciles!
+    // NEW-19 & OCC: Execute in-place PUTs via the module-level registry (with OCC expected_updated_at / expected_sha256)!
     if (isInPlaceUpdate && targetEditId) {
+      const baseSnap = cleanSnapshotRef.current;
+      const expectedUpdatedAt =
+        baseSnap.id === targetEditId && typeof baseSnap.updatedAt === 'number'
+          ? baseSnap.updatedAt
+          : null;
+      const expectedSha256 =
+        baseSnap.id === targetEditId &&
+        typeof baseSnap.sha256 === 'string' &&
+        baseSnap.sha256.length > 0
+          ? baseSnap.sha256
+          : null;
+
       moduleInPlacePutSeq += 1;
       const putEntry: ModulePendingInPlacePut = {
         seq: moduleInPlacePutSeq,
@@ -1266,7 +1414,7 @@ export const LearnView: React.FC<LearnViewProps> = ({
         submittedName: cleanName,
         submittedFormat: snapshotFormat,
         submittedText: snapshotText,
-        preUpdateCleanSnapshot: cleanSnapshotRef.current,
+        preUpdateCleanSnapshot: baseSnap,
         discarded: false,
       };
       MODULE_ACTIVE_INPLACE_PUTS.set(targetEditId, putEntry);
@@ -1277,6 +1425,8 @@ export const LearnView: React.FC<LearnViewProps> = ({
           name: cleanName,
           format: snapshotFormat,
           content_text: snapshotText,
+          ...(expectedUpdatedAt !== null ? { expected_updated_at: expectedUpdatedAt } : {}),
+          ...(expectedSha256 !== null ? { expected_sha256: expectedSha256 } : {}),
         })
         .then((saved) => {
           if (MODULE_ACTIVE_INPLACE_PUTS.get(targetEditId)?.seq === putEntry.seq) {
@@ -1285,6 +1435,12 @@ export const LearnView: React.FC<LearnViewProps> = ({
           modulePutSettleClock += 1;
           if (!MOUNTED_LEARN_INSTANCE_IDS.has(putEntry.originInstanceId)) {
             MODULE_UNVERIFIED_DATASET_IDS.set(saved.id, modulePutSettleClock);
+            moduleLastUnmountedReconcile = {
+              saved,
+              format: snapshotFormat,
+              text: snapshotText,
+              settledAtClock: modulePutSettleClock,
+            };
           }
           MODULE_COMMITTED_DATASET_OVERRIDES.set(saved.id, {
             item: {
@@ -1296,14 +1452,7 @@ export const LearnView: React.FC<LearnViewProps> = ({
             settledAtClock: modulePutSettleClock,
           });
           notifyModulePutStateListeners();
-          if (MODULE_PUT_EVENT_LISTENERS.size === 0) {
-            moduleLastUnmountedReconcile = {
-              saved,
-              format: snapshotFormat,
-              text: snapshotText,
-              settledAtClock: modulePutSettleClock,
-            };
-          } else {
+          if (MODULE_PUT_EVENT_LISTENERS.size > 0) {
             for (const listener of Array.from(MODULE_PUT_EVENT_LISTENERS)) {
               listener({ kind: 'resolved', entry: putEntry, saved });
             }
@@ -1364,6 +1513,8 @@ export const LearnView: React.FC<LearnViewProps> = ({
           name: saved.name,
           format: snapshotFormat,
           text: snapshotText,
+          updatedAt: extractDatasetUpdatedAt(saved),
+          sha256: extractDatasetSha256(saved),
         });
         if (saveContentGen === editorGenerationRef.current) {
           const pendingValCtrl = validateAbortRef.current as AbortController | null;
@@ -1519,7 +1670,27 @@ export const LearnView: React.FC<LearnViewProps> = ({
         commitCleanSnapshot(latestClean);
         setNumDrafts({});
         setNumErrors({});
-        setValidation(validateDatasetLocally(latestClean.format, latestClean.text, lang));
+        const srvMatch =
+          latestClean.id !== null
+            ? savedDatasetsRef.current.find((item) => item.id === latestClean.id)
+            : undefined;
+        const remoteVal =
+          srvMatch && srvMatch.content_text === latestClean.text
+            ? buildRemoteValidationResult(srvMatch, currentLangRef.current)
+            : null;
+        if (remoteVal) {
+          remoteValidationOverrideRef.current = {
+            format: latestClean.format,
+            text: latestClean.text,
+            result: remoteVal,
+          };
+          setValidation(remoteVal);
+        } else {
+          remoteValidationOverrideRef.current = null;
+          setValidation(
+            validateDatasetLocally(latestClean.format, latestClean.text, currentLangRef.current)
+          );
+        }
         setTab(nextTab);
         if (focusAfter) {
           window.requestAnimationFrame(() => {
@@ -3090,15 +3261,31 @@ export const LearnView: React.FC<LearnViewProps> = ({
                           }
                           onClick={() => {
                             if (MODULE_ACTIVE_INPLACE_PUTS.size > 0) return;
-                            runWithDirtyCheck(() =>
+                            const targetId = ds.id;
+                            const fallbackDs = ds;
+                            runWithDirtyCheck(() => {
+                              if (MODULE_ACTIVE_INPLACE_PUTS.size > 0) return;
+                              // Repro A: Resolve the LATEST dataset row from `savedDatasetsRef.current` AT CONFIRMATION TIME!
+                              const latestFromList = savedDatasetsRef.current.find(
+                                (item) => item.id === targetId && item.content_text !== undefined
+                              );
+                              if (!latestFromList) {
+                                MODULE_UNVERIFIED_DATASET_IDS.set(targetId, modulePutSettleClock);
+                              }
+                              const latest = latestFromList ?? fallbackDs;
                               commitNewEditorDocument({
-                                id: ds.id,
-                                name: ds.name,
-                                format: ds.format,
-                                text: ds.content_text ?? '',
-                                remoteOverride: buildRemoteValidationResult(ds, lang),
-                              })
-                            );
+                                id: latest.id,
+                                name: latest.name,
+                                format: latest.format,
+                                text: latest.content_text ?? '',
+                                updatedAt: extractDatasetUpdatedAt(latest),
+                                sha256: extractDatasetSha256(latest),
+                                remoteOverride: buildRemoteValidationResult(
+                                  latest,
+                                  currentLangRef.current
+                                ),
+                              });
+                            });
                           }}
                           className="btn-surface min-h-11 px-2.5 rounded-lg text-xs"
                         >

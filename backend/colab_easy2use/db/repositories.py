@@ -36,6 +36,16 @@ class RevisionConflictError(Exception):
         self.actual = actual
 
 
+class DatasetConflictError(Exception):
+    """Raised when an optimistic concurrency check fails during dataset update."""
+
+    def __init__(self, current: dict[str, Any], message: str | None = None) -> None:
+        super().__init__(
+            message or "Dataset was modified concurrently; refresh before saving"
+        )
+        self.current = current
+
+
 class SessionsRepository:
     """CRUD & ledger queries for `sessions_ledger` (auto-scoped to `default_scope`)."""
 
@@ -1572,7 +1582,14 @@ class DatasetsRepository:
         assert created is not None
         return created
 
-    async def update(self, dataset_id: str, fields: dict[str, Any]) -> dict[str, Any] | None:
+    async def update(
+        self,
+        dataset_id: str,
+        fields: dict[str, Any],
+        *,
+        expected_updated_at: int | None = None,
+        expected_sha256: str | None = None,
+    ) -> dict[str, Any] | None:
         allowed = {
             "name",
             "format",
@@ -1588,23 +1605,68 @@ class DatasetsRepository:
         payload = dict(fields)
         if "validation_errors" in payload:
             payload["validation_errors_json"] = json.dumps(payload.pop("validation_errors"))
-        payload.setdefault("updated_at", now_ms())
 
-        assignments: list[str] = []
-        params: list[Any] = []
-        for k, v in payload.items():
-            if k in allowed:
-                assignments.append(f"{k} = ?")
-                params.append(v)
-        if not assignments:
-            return await self.get(dataset_id)
+        async with self.db.transaction(immediate=True) as conn:
+            async with conn.execute(
+                "SELECT * FROM datasets WHERE id = ?",
+                (dataset_id,),
+            ) as cur:
+                existing_row = await cur.fetchone()
+            if existing_row is None:
+                return None
+            existing = self.decode(dict(existing_row))
+            assert existing is not None
 
-        params.append(dataset_id)
-        await self.db.execute_write(
-            f"UPDATE datasets SET {', '.join(assignments)} WHERE id = ?",
-            params,
-        )
-        return await self.get(dataset_id)
+            existing_updated_at = int(existing["updated_at"])
+            existing_sha256 = str(existing["sha256"])
+            if expected_updated_at is not None and existing_updated_at != int(expected_updated_at):
+                raise DatasetConflictError(current=existing)
+            if expected_sha256 is not None and existing_sha256 != str(expected_sha256):
+                raise DatasetConflictError(current=existing)
+
+            requested_ts = int(payload.get("updated_at") or 0)
+            payload["updated_at"] = max(now_ms(), requested_ts, existing_updated_at + 1)
+
+            assignments: list[str] = []
+            params: list[Any] = []
+            for k, v in payload.items():
+                if k in allowed:
+                    assignments.append(f"{k} = ?")
+                    params.append(v)
+            if not assignments:
+                return existing
+
+            where_clauses = ["id = ?"]
+            params.append(dataset_id)
+            if expected_updated_at is not None:
+                where_clauses.append("updated_at = ?")
+                params.append(int(expected_updated_at))
+            if expected_sha256 is not None:
+                where_clauses.append("sha256 = ?")
+                params.append(str(expected_sha256))
+
+            cur = await conn.execute(
+                f"UPDATE datasets SET {', '.join(assignments)} WHERE {' AND '.join(where_clauses)}",
+                params,
+            )
+            if cur.rowcount != 1:
+                async with conn.execute(
+                    "SELECT * FROM datasets WHERE id = ?",
+                    (dataset_id,),
+                ) as latest_cur:
+                    latest_row = await latest_cur.fetchone()
+                if latest_row is None:
+                    return None
+                latest = self.decode(dict(latest_row))
+                assert latest is not None
+                raise DatasetConflictError(current=latest)
+
+            async with conn.execute(
+                "SELECT * FROM datasets WHERE id = ?",
+                (dataset_id,),
+            ) as updated_cur:
+                updated_row = await updated_cur.fetchone()
+            return self.decode(dict(updated_row) if updated_row is not None else None)
 
     async def delete(self, dataset_id: str) -> bool:
         existing = await self.get(dataset_id)

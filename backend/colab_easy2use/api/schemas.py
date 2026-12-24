@@ -177,6 +177,8 @@ class DatasetUpdateRequest(StrictModel):
     name: str | None = Field(default=None, min_length=1, max_length=120)
     format: Literal["alpaca", "sharegpt", "jsonl"] | None = None
     content_text: str | None = Field(default=None, max_length=10_000_000)
+    expected_updated_at: int | None = Field(default=None, ge=0)
+    expected_sha256: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 class DatasetValidateRequest(StrictModel):

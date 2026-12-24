@@ -272,6 +272,7 @@ export interface DatasetItem {
   validation_errors?: DatasetValidationError[];
   created_at: string | number;
   updated_at: string | number;
+  server_updated_at?: number | null;
 }
 
 export interface VramEstimateRequest {
