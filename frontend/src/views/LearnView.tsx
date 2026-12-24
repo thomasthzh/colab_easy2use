@@ -236,6 +236,7 @@ let moduleLastUnmountedReconcile: {
   saved: DatasetItem;
   format: DatasetFormat;
   text: string;
+  settledAtClock: number;
 } | null = null;
 const MODULE_ACTIVE_INPLACE_PUTS = new Map<string, ModulePendingInPlacePut>();
 const MODULE_COMMITTED_DATASET_OVERRIDES = new Map<
@@ -446,19 +447,24 @@ export const LearnView: React.FC<LearnViewProps> = ({
   );
 
   // Consume any unmounted in-place completion (including persisted remote validation errors, P2-06)
-  // or bind to an active in-flight in-place PUT across route remounts (NEW-19)
-  const initialMountBundle = useMemo<{
+  // or bind to an active in-flight in-place PUT across route remounts (NEW-19).
+  // Use a ref initializer (StrictMode-pure: identical across React StrictMode double-render!)
+  const mountBundleRef = useRef<{
     seed: CleanDatasetSnapshot;
     remoteOverride: DatasetValidationResult | null;
-  }>(() => {
+    fromUnmountedReconcile: boolean;
+  } | null>(null);
+  if (mountBundleRef.current === null) {
     const activePut = getFirstActiveModulePut();
     if (activePut) {
-      return { seed: activePut.preUpdateCleanSnapshot, remoteOverride: null };
-    }
-    if (moduleLastUnmountedReconcile) {
+      mountBundleRef.current = {
+        seed: activePut.preUpdateCleanSnapshot,
+        remoteOverride: null,
+        fromUnmountedReconcile: false,
+      };
+    } else if (moduleLastUnmountedReconcile) {
       const committed = moduleLastUnmountedReconcile;
-      moduleLastUnmountedReconcile = null;
-      return {
+      mountBundleRef.current = {
         seed: {
           id: committed.saved.id,
           name: committed.saved.name,
@@ -466,22 +472,29 @@ export const LearnView: React.FC<LearnViewProps> = ({
           text: committed.text,
         },
         remoteOverride: buildRemoteValidationResult(committed.saved, lang),
+        fromUnmountedReconcile: true,
+      };
+    } else {
+      mountBundleRef.current = {
+        seed: {
+          id: null,
+          name: 'alpaca-qlora-starter',
+          format: 'alpaca',
+          text: buildStarterJsonl('alpaca', lang),
+        },
+        remoteOverride: null,
+        fromUnmountedReconcile: false,
       };
     }
-    return {
-      seed: {
-        id: null,
-        name: 'alpaca-qlora-starter',
-        format: 'alpaca',
-        text: buildStarterJsonl('alpaca', lang),
-      },
-      remoteOverride: null,
-    };
-  }, []);
+  }
 
+  const initialMountBundle = mountBundleRef.current;
   const initialMountSeed = initialMountBundle.seed;
   const hasInitialActivePut = MODULE_ACTIVE_INPLACE_PUTS.size > 0;
   const [hasModuleActivePut, setHasModuleActivePut] = useState<boolean>(hasInitialActivePut);
+  const [unmountedSeedVerifying, setUnmountedSeedVerifying] = useState<boolean>(
+    initialMountBundle.fromUnmountedReconcile
+  );
   const [dsFormat, setDsFormat] = useState<DatasetFormat>(initialMountSeed.format);
   const [dsName, setDsName] = useState<string>(initialMountSeed.name);
   const [editingId, setEditingId] = useState<string | null>(initialMountSeed.id);
@@ -559,6 +572,11 @@ export const LearnView: React.FC<LearnViewProps> = ({
   toastSuccessRef.current = onToastSuccess;
   const toastErrorRef = useRef(onToastError);
   toastErrorRef.current = onToastError;
+  const currentEditingIdRef = useRef<string | null>(editingId);
+  currentEditingIdRef.current = editingId;
+  const savingDsRef = useRef<boolean>(savingDs);
+  savingDsRef.current = savingDs;
+  const staleServerConflictIdRef = useRef<string | null>(null);
   const currentDsNameRef = useRef<string>(dsName);
   currentDsNameRef.current = dsName;
   const editorRef = useRef<HTMLTextAreaElement | null>(null);
@@ -584,6 +602,8 @@ export const LearnView: React.FC<LearnViewProps> = ({
     dsName !== cleanSnapshot.name ||
     dsFormat !== cleanSnapshot.format ||
     hasPendingNumDrafts;
+  const isEditorDirtyRef = useRef<boolean>(isEditorDirty);
+  isEditorDirtyRef.current = isEditorDirty;
 
   useEffect(() => {
     onDirtyStateChange?.(isEditorDirty);
@@ -597,13 +617,23 @@ export const LearnView: React.FC<LearnViewProps> = ({
 
   // P0-03 & P0-04: Stable `[]`-dependency `refreshSavedDatasets` that ONLY applies committed overrides to
   // in-flight GET requests initiated BEFORE a PUT settled (`override.settledAtClock > clockBeforeGet`),
-  // evicting the override once a fresh post-settlement GET returns authoritative server state (preserving external edits C)!
+  // evicting overrides & `moduleLastUnmountedReconcile` once a fresh post-settlement GET returns authoritative server state,
+  // and reconciling an untouched editor directly to authoritative server content C (while preserving newer local edits)!
   const refreshSavedDatasets = useCallback(async () => {
     const reqSeq = ++datasetsReqSeqRef.current;
     const clockBeforeGet = modulePutSettleClock;
     try {
       const items = await api.getDatasets();
       if (reqSeq !== datasetsReqSeqRef.current) return;
+
+      if (
+        moduleLastUnmountedReconcile &&
+        moduleLastUnmountedReconcile.settledAtClock <= clockBeforeGet &&
+        MODULE_ACTIVE_INPLACE_PUTS.size === 0
+      ) {
+        moduleLastUnmountedReconcile = null;
+      }
+
       const merged =
         MODULE_COMMITTED_DATASET_OVERRIDES.size > 0
           ? items.map((item) => {
@@ -620,6 +650,69 @@ export const LearnView: React.FC<LearnViewProps> = ({
           : items;
       setSavedDatasets(merged);
       setDatasetsLoadError(null);
+
+      // P0-04: Reconcile active editor against authoritative post-settlement server item C!
+      const activeId = currentEditingIdRef.current;
+      if (
+        activeId !== null &&
+        MODULE_ACTIVE_INPLACE_PUTS.size === 0 &&
+        !savingDsRef.current &&
+        !inPlaceDiscardSettlingRef.current
+      ) {
+        const serverItem = merged.find((it) => it.id === activeId);
+        if (serverItem && serverItem.content_text !== undefined) {
+          const serverText = serverItem.content_text;
+          const cleanSnap = cleanSnapshotRef.current;
+          const serverDiffersFromClean =
+            cleanSnap.id === activeId &&
+            (serverText !== cleanSnap.text ||
+              serverItem.name !== cleanSnap.name ||
+              serverItem.format !== cleanSnap.format);
+
+          if (serverDiffersFromClean) {
+            if (!isEditorDirtyRef.current) {
+              // Untouched editor holding stale B (e.g. from unmounted PUT completion): sync atomically to server C!
+              validateAbortRef.current?.abort();
+              validateAbortRef.current = null;
+              editorGenerationRef.current += 1;
+              staleServerConflictIdRef.current = null;
+              setDsName(serverItem.name);
+              setDsFormat(serverItem.format);
+              setJsonlText(serverText);
+              commitCleanSnapshot({
+                id: serverItem.id,
+                name: serverItem.name,
+                format: serverItem.format,
+                text: serverText,
+              });
+              setNumDrafts({});
+              setNumErrors({});
+              const activeLang = currentLangRef.current;
+              const remoteVal = buildRemoteValidationResult(serverItem, activeLang);
+              if (remoteVal) {
+                remoteValidationOverrideRef.current = {
+                  format: serverItem.format,
+                  text: serverText,
+                  result: remoteVal,
+                };
+                setValidation(remoteVal);
+              } else {
+                remoteValidationOverrideRef.current = null;
+                setValidation(validateDatasetLocally(serverItem.format, serverText, activeLang));
+              }
+            } else {
+              // Preserve genuinely newer local edits D, advance clean baseline to C, and guard against silent stale PUT overwrite!
+              staleServerConflictIdRef.current = activeId;
+              commitCleanSnapshot({
+                id: serverItem.id,
+                name: serverItem.name,
+                format: serverItem.format,
+                text: serverText,
+              });
+            }
+          }
+        }
+      }
     } catch (err) {
       if (reqSeq !== datasetsReqSeqRef.current) return;
       setDatasetsLoadError(
@@ -628,9 +721,10 @@ export const LearnView: React.FC<LearnViewProps> = ({
     } finally {
       if (reqSeq === datasetsReqSeqRef.current) {
         setDatasetsLoading(false);
+        setUnmountedSeedVerifying(false);
       }
     }
-  }, []);
+  }, [commitCleanSnapshot]);
 
   const refreshSavedDatasetsRef = useRef(refreshSavedDatasets);
   refreshSavedDatasetsRef.current = refreshSavedDatasets;
@@ -642,6 +736,9 @@ export const LearnView: React.FC<LearnViewProps> = ({
   // NEW-19, NEW-20, NEW-21 & P0-03: Subscribe ONCE per component mount (`[]` deps!) so language switches (`EN <-> ZH`)
   // NEVER run unmount cleanup or mark an active non-discarded PUT as `discarded`!
   useEffect(() => {
+    if (MODULE_ACTIVE_INPLACE_PUTS.size === 0) {
+      moduleLastUnmountedReconcile = null;
+    }
     const syncPutFlag = () => {
       const active = MODULE_ACTIVE_INPLACE_PUTS.size > 0;
       setHasModuleActivePut(active);
@@ -821,6 +918,8 @@ export const LearnView: React.FC<LearnViewProps> = ({
       docSwitchEpochRef.current += 1;
       createDiscardEpochRef.current += 1;
       saveReqSeqRef.current += 1;
+      staleServerConflictIdRef.current = null;
+      setUnmountedSeedVerifying(false);
       setInPlaceSettling(false);
       setSavingDs(false);
       bumpEditorMutation();
@@ -917,6 +1016,8 @@ export const LearnView: React.FC<LearnViewProps> = ({
       docSwitchEpochRef.current += 1;
       createDiscardEpochRef.current += 1;
       saveReqSeqRef.current += 1;
+      staleServerConflictIdRef.current = null;
+      setUnmountedSeedVerifying(false);
       setInPlaceSettling(false);
       setSavingDs(false);
       remoteValidationOverrideRef.current = null;
@@ -964,6 +1065,8 @@ export const LearnView: React.FC<LearnViewProps> = ({
       docSwitchEpochRef.current += 1;
       createDiscardEpochRef.current += 1;
       saveReqSeqRef.current += 1;
+      staleServerConflictIdRef.current = null;
+      setUnmountedSeedVerifying(false);
       setInPlaceSettling(false);
       setSavingDs(false);
       remoteValidationOverrideRef.current = null;
@@ -1033,7 +1136,11 @@ export const LearnView: React.FC<LearnViewProps> = ({
   };
 
   const persistDataset = async (forceCreateCopy: boolean) => {
-    if (savingDs || MODULE_ACTIVE_INPLACE_PUTS.size > 0) return;
+    if (savingDs || unmountedSeedVerifying || MODULE_ACTIVE_INPLACE_PUTS.size > 0) return;
+    if (!forceCreateCopy && editingId && staleServerConflictIdRef.current === editingId) {
+      onToastError(t.tabDatasetStudio, t.settingsConflictErr);
+      return;
+    }
     starterAbortRef.current?.abort();
     starterAbortRef.current = null;
     validateAbortRef.current?.abort();
@@ -1111,6 +1218,7 @@ export const LearnView: React.FC<LearnViewProps> = ({
               saved,
               format: snapshotFormat,
               text: snapshotText,
+              settledAtClock: modulePutSettleClock,
             };
           } else {
             for (const listener of Array.from(MODULE_PUT_EVENT_LISTENERS)) {
@@ -1309,6 +1417,7 @@ export const LearnView: React.FC<LearnViewProps> = ({
           setSavingDs(false);
         }
         const latestClean = cleanSnapshotRef.current;
+        staleServerConflictIdRef.current = null;
         setEditingId(latestClean.id);
         setDsName(latestClean.name);
         setDsFormat(latestClean.format);
@@ -2196,7 +2305,13 @@ export const LearnView: React.FC<LearnViewProps> = ({
 
               <button
                 type="button"
-                disabled={savingDs || loadingStarter || inPlaceDiscardSettling || hasModuleActivePut}
+                disabled={
+                  savingDs ||
+                  loadingStarter ||
+                  inPlaceDiscardSettling ||
+                  hasModuleActivePut ||
+                  unmountedSeedVerifying
+                }
                 data-testid="save-dataset-btn"
                 onClick={() => void persistDataset(false)}
                 className="btn-primary-cyan min-h-11 px-3.5 rounded-lg text-xs inline-flex items-center gap-1.5"
