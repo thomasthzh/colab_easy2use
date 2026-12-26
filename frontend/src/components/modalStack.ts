@@ -1,11 +1,15 @@
+import { toastStore } from '../stores/toastStore';
+import { acquireScrollLock } from '../stores/viewportStore';
+
 /**
- * Centralized modal & overlay stack manager:
+ * Centralized modal & overlay stack manager (Blueprint Section 3.4):
  * - Coordinates single topmost Escape & Tab focus containment across stacked overlays.
- * - Manages document.body.style.overflow lock centrally so out-of-order overlay unmounts
- *   can NEVER leave body scrolling locked.
+ * - Uses getClientRects() for reliable focusable visibility checks (supports fixed overlays).
+ * - Applies #app-shell[inert] and pauses non-blocking ToastStack while modals are open.
+ * - Uses reference-counted scroll lock (body fixed + savedY) so out-of-order unmounts never stick.
  */
 const activeModalStack: string[] = [];
-let savedBodyOverflow: string | null = null;
+let releaseScrollLock: (() => void) | null = null;
 
 export const FOCUSABLE_SELECTOR = [
   'a[href]',
@@ -16,6 +20,17 @@ export const FOCUSABLE_SELECTOR = [
   '[tabindex]:not([tabindex="-1"])',
 ].join(',');
 
+function setAppShellInert(inert: boolean): void {
+  if (typeof document === 'undefined') return;
+  const shell = document.getElementById('app-shell');
+  if (!shell) return;
+  if (inert) {
+    shell.setAttribute('inert', '');
+  } else {
+    shell.removeAttribute('inert');
+  }
+}
+
 export function pushModalLayer(id: string): void {
   const wasEmpty = activeModalStack.length === 0;
   const idx = activeModalStack.indexOf(id);
@@ -24,9 +39,10 @@ export function pushModalLayer(id: string): void {
   }
   activeModalStack.push(id);
 
-  if (wasEmpty && typeof document !== 'undefined') {
-    savedBodyOverflow = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
+  if (wasEmpty) {
+    releaseScrollLock = acquireScrollLock();
+    setAppShellInert(true);
+    toastStore.setModalPaused(true);
   }
 }
 
@@ -35,28 +51,33 @@ export function removeModalLayer(id: string): void {
   if (idx !== -1) {
     activeModalStack.splice(idx, 1);
   }
-  if (activeModalStack.length === 0 && typeof document !== 'undefined') {
-    document.body.style.overflow = savedBodyOverflow ?? '';
-    savedBodyOverflow = null;
+  if (activeModalStack.length === 0) {
+    releaseScrollLock?.();
+    releaseScrollLock = null;
+    setAppShellInert(false);
+    toastStore.setModalPaused(false);
   }
 }
 
 export function isTopmostModalLayer(id: string): boolean {
-  return (
-    activeModalStack.length > 0 &&
-    activeModalStack[activeModalStack.length - 1] === id
-  );
+  return activeModalStack.length > 0 && activeModalStack[activeModalStack.length - 1] === id;
 }
 
 export function hasAnyOpenModalLayer(): boolean {
   return activeModalStack.length > 0;
 }
 
+export function isFocusableVisible(el: HTMLElement): boolean {
+  if (el.getClientRects().length === 0) return false;
+  const style = window.getComputedStyle(el);
+  return style.visibility !== 'hidden' && style.display !== 'none';
+}
+
 export function trapTabWithin(container: HTMLElement | null, e: KeyboardEvent): void {
   if (!container) return;
   const focusables = Array.from(
     container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)
-  ).filter((el) => el.offsetParent !== null || el === document.activeElement);
+  ).filter((el) => isFocusableVisible(el) || el === document.activeElement);
 
   if (focusables.length === 0) {
     e.preventDefault();

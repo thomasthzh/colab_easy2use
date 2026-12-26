@@ -8,10 +8,12 @@ from fastapi import APIRouter, Query, Request
 from fastapi.responses import StreamingResponse
 
 from ..auth.base import Principal
+from ..auth.middleware import make_error_response
+from ..services.events import SSE_HEARTBEAT_INTERVAL_S
 
 router = APIRouter(prefix="/api/v1", tags=["events"])
 
-_PRIVATE_EVENT_PREFIXES = ("dataset.", "job.", "session.", "recipe.", "watchdog.")
+_PRIVATE_EVENT_PREFIXES = ("dataset.", "job.", "session.", "recipe.", "watchdog.", "quota.")
 
 
 def _principal(request: Request) -> Principal | None:
@@ -19,8 +21,10 @@ def _principal(request: Request) -> Principal | None:
     return p if isinstance(p, Principal) else None
 
 
-def _is_admin(principal: Principal | None) -> bool:
-    return principal is None or principal.is_admin()
+def _is_admin(principal: Principal | None, state: Any | None = None) -> bool:
+    if principal is None:
+        return getattr(getattr(state, "config", None), "auth_mode", None) == "none"
+    return principal.is_admin()
 
 
 async def _owned_entity_ids(state: Any, owner_id: str) -> set[str]:
@@ -45,11 +49,6 @@ async def _owned_entity_ids_for_events(
     owner_id: str,
     events: list[dict[str, Any]],
 ) -> set[str]:
-    """Resolve ownership of exact entity_ids referenced by owner-less events via primary-key SQL lookups.
-
-    Avoids any LIMIT truncation (e.g. >200 owned sessions) while keeping fail-closed filtering
-    for deleted, unknown, or foreign entity_ids.
-    """
     candidate_ids: set[str] = set()
     for ev in events:
         payload = ev.get("payload")
@@ -100,7 +99,6 @@ def event_visible_to_user(
     if entity_id:
         return str(entity_id) in owned_entities
 
-    # Any private-domain event lacking an explicit matching owner is withheld from non-admins.
     if any(ev_type.startswith(prefix) for prefix in _PRIVATE_EVENT_PREFIXES):
         return False
     return True
@@ -122,10 +120,17 @@ async def list_events(
     request: Request,
     after: int = Query(default=0, ge=0),
     limit: int = Query(default=100, ge=1, le=500),
-) -> dict[str, Any]:
+) -> Any:
     state = request.app.state.app_state
     principal = _principal(request)
-    owner_filter = None if _is_admin(principal) else principal.id  # type: ignore[union-attr]
+    if principal is None and not _is_admin(principal, state):
+        return make_error_response(
+            status_code=401,
+            code="unauthenticated",
+            message="Authentication required",
+            request_id=getattr(request.state, "request_id", "") or "",
+        )
+    owner_filter = None if _is_admin(principal, state) else principal.id  # type: ignore[union-attr]
     if after > 0:
         items = await state.events.replay(after_id=after, limit=limit, owner=owner_filter)
     else:
@@ -138,18 +143,32 @@ async def list_events(
             for ev in items
             if event_visible_to_user(ev, owner_id=owner_filter, owned_entities=owned)
         ]
-    return {"items": items}
+    return {
+        "items": items,
+        "watermark": await state.events.get_watermark(),
+        "event_epoch": getattr(state.events, "event_epoch", ""),
+    }
 
 
 @router.get("/events/stream")
 async def stream_events(
     request: Request,
     after: int = Query(default=0, ge=0),
-) -> StreamingResponse:
+) -> Any:
     state = request.app.state.app_state
     principal = _principal(request)
-    is_admin = _is_admin(principal)
+    is_admin = _is_admin(principal, state)
+    if principal is None and not is_admin:
+        return make_error_response(
+            status_code=401,
+            code="unauthenticated",
+            message="Authentication required",
+            request_id=getattr(request.state, "request_id", "") or "",
+        )
     owner_filter = None if is_admin else principal.id  # type: ignore[union-attr]
+    conn_owner = principal.id if principal is not None else "local"
+    session_jti = getattr(principal, "session_jti", None) if principal is not None else None
+
     header_last_id = request.headers.get("last-event-id") or request.headers.get("Last-Event-ID")
     after_id = after
     if header_last_id:
@@ -160,11 +179,22 @@ async def stream_events(
 
     async def event_generator():
         async for chunk in state.events.stream_sse(
-            after_id=after_id, ping_interval_s=15.0, owner=owner_filter
+            after_id=after_id,
+            ping_interval_s=SSE_HEARTBEAT_INTERVAL_S,
+            owner=owner_filter,
+            is_admin=is_admin,
+            connections=getattr(state, "connections", None),
+            connection_owner=conn_owner,
+            session_jti=session_jti,
         ):
             if await request.is_disconnected():
                 break
-            if is_admin or chunk.startswith(":"):
+            if (
+                is_admin
+                or chunk.startswith(":")
+                or chunk.startswith("event: heartbeat")
+                or chunk.startswith("event: resync_required")
+            ):
                 yield chunk
                 continue
             ev = _extract_sse_event_dict(chunk)
@@ -182,7 +212,6 @@ async def stream_events(
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache, no-transform",
-            "Connection": "keep-alive",
             "X-Accel-Buffering": "no",
         },
     )

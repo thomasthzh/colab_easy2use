@@ -8,12 +8,14 @@ import hashlib
 import json
 import logging
 import math
+import os
 import uuid
 from typing import Any
 
 from ..config import GPU_BY_ID, Settings
-from ..db.repositories import Repositories, now_ms
+from ..db.repositories import DatasetConflictError, Repositories, RevisionConflictError, now_ms
 from ..providers.base import ColabProvider, ConfigError, NotFoundError, ProviderError
+from .allocation_policy import KeyedLockRegistry
 from .budget import utc_midnight_ms
 from .events import EventBus
 from .sessions import SessionService
@@ -86,7 +88,13 @@ def _validate_and_normalize_payload(
         wf = data.get("workflow")
         if wf is None:
             wf = data.get("workflow_json")
+        if wf is None:
+            wf = data.get("comfy_workflow")
         wf_path = str(data.get("workflow_path") or "").strip()
+        if wf_path:
+            if ".." in wf_path or any(ord(ch) < 32 for ch in wf_path):
+                raise ConfigError("comfy_batch 'workflow_path' must not contain '..' or control characters.")
+            data["workflow_path"] = wf_path
         parsed_wf: dict[str, Any] | None = None
         if isinstance(wf, str) and wf.strip():
             try:
@@ -145,12 +153,34 @@ def _validate_and_normalize_payload(
             raw_r = data["lora_rank"]
             if isinstance(raw_r, bool) or not isinstance(raw_r, int) or raw_r < 1 or raw_r > 512:
                 raise ConfigError("lora_finetune 'lora_rank' must be an integer between 1 and 512.")
-        model = str(data.get("model") or data.get("command_or_target") or "").strip()
+        if "lora_alpha" in data and data["lora_alpha"] is not None:
+            raw_a = data["lora_alpha"]
+            if isinstance(raw_a, bool) or not isinstance(raw_a, (int, float)) or float(raw_a) <= 0:
+                raise ConfigError("lora_finetune 'lora_alpha' must be a positive number.")
+        if "rs_lora" in data and data["rs_lora"] is not None:
+            data["rs_lora"] = bool(data["rs_lora"])
+        if "target_modules" in data and data["target_modules"] is not None:
+            if not isinstance(data["target_modules"], list) or not all(
+                isinstance(m, str) and m.strip() for m in data["target_modules"]
+            ):
+                raise ConfigError("lora_finetune 'target_modules' must be a list of non-empty strings.")
+            data["target_modules"] = [m.strip() for m in data["target_modules"]]
+        if "seq_len" in data and data["seq_len"] is not None:
+            raw_sl = data["seq_len"]
+            if isinstance(raw_sl, bool) or not isinstance(raw_sl, int) or raw_sl < 64 or raw_sl > 131072:
+                raise ConfigError("lora_finetune 'seq_len' must be an integer between 64 and 131072.")
+        if "batch_size" in data and data["batch_size"] is not None:
+            raw_bs = data["batch_size"]
+            if isinstance(raw_bs, bool) or not isinstance(raw_bs, int) or raw_bs < 1 or raw_bs > 1024:
+                raise ConfigError("lora_finetune 'batch_size' must be an integer between 1 and 1024.")
+        model = str(data.get("model") or data.get("model_id") or data.get("command_or_target") or "").strip()
         config_path = str(data.get("config_path") or "").strip()
         if not model and not config_path:
             raise ConfigError(
                 "lora_finetune job requires a non-empty 'model' or 'config_path' in payload."
             )
+        if model and not data.get("model"):
+            data["model"] = model
 
     return data
 
@@ -162,6 +192,7 @@ def _make_job_fingerprint(
     job_type: str,
     accelerator_pref: str,
     dataset_id: str | None,
+    expected_dataset_sha256: str | None = None,
     priority: int,
     max_retries: int,
     estimated_cu: float,
@@ -174,6 +205,7 @@ def _make_job_fingerprint(
             "job_type": job_type,
             "accelerator_pref": accelerator_pref,
             "dataset_id": dataset_id,
+            "expected_dataset_sha256": expected_dataset_sha256,
             "priority": int(priority),
             "max_retries": int(max_retries),
             "estimated_cu": round(float(estimated_cu), 4),
@@ -207,31 +239,40 @@ class BatchSchedulerService:
         self._task: asyncio.Task[None] | None = None
         self._stop_event = asyncio.Event()
         self._run_lock = asyncio.Lock()
-        self._job_locks: dict[str, asyncio.Lock] = {}
+        self._job_lock_registry = KeyedLockRegistry()
         self._active_job_task: asyncio.Task[Any] | None = None
         self._active_job_id: str | None = None
         self._active_attempt_id: str | None = None
+        self._drain_tasks: set[asyncio.Task[Any]] = set()
         self._shutting_down: bool = False
 
-    def _get_job_lock(self, job_id: str) -> asyncio.Lock:
-        lock = self._job_locks.get(job_id)
-        if lock is None:
-            lock = asyncio.Lock()
-            self._job_locks[job_id] = lock
-        return lock
+    def _job_lock(self, job_id: str) -> contextlib.AbstractAsyncContextManager[None]:
+        return self._job_lock_registry.lock(job_id)
 
     @property
     def provider_scope(self) -> str:
         return self.settings.provider_scope
 
     async def recover_on_startup(self) -> int:
-        """Re-queue or fail jobs left in RUNNING state from a previous process crash."""
+        """Recover jobs left in RUNNING/CANCELLING/RECOVERING state after a backend crash."""
         running_jobs = await self.repos.batch_jobs.list_by_status(
-            ("RUNNING",), provider_scope=self.provider_scope
+            ("RUNNING", "CANCELLING", "RECOVERING"), provider_scope=self.provider_scope
         )
         recovered = 0
         for job in running_jobs:
-            if int(job["retries"]) < int(job["max_retries"]):
+            if job["status"] == "CANCELLING":
+                await self.repos.batch_jobs.update(
+                    job["id"],
+                    {
+                        "status": "CANCELLED",
+                        "finished_at": now_ms(),
+                        "attempt_id": None,
+                        "worker_id": None,
+                        "error": job.get("error") or "Cancelled across backend restart",
+                    },
+                    provider_scope=self.provider_scope,
+                )
+            elif int(job["retries"]) < int(job["max_retries"]):
                 await self.repos.batch_jobs.update(
                     job["id"],
                     {
@@ -241,6 +282,7 @@ class BatchSchedulerService:
                         "worker_id": None,
                         "error": "Recovered after backend restart",
                     },
+                    provider_scope=self.provider_scope,
                 )
             else:
                 await self.repos.batch_jobs.update(
@@ -253,6 +295,7 @@ class BatchSchedulerService:
                         "worker_id": None,
                         "error": "Interrupted by backend restart (max retries reached)",
                     },
+                    provider_scope=self.provider_scope,
                 )
             recovered += 1
         return recovered
@@ -291,6 +334,7 @@ class BatchSchedulerService:
         job_type: str,
         accelerator_pref: str = "L4",
         dataset_id: str | None = None,
+        expected_dataset_sha256: str | None = None,
         priority: int = 50,
         max_retries: int = 1,
         estimated_cu: float | None = None,
@@ -309,10 +353,8 @@ class BatchSchedulerService:
         if acc not in GPU_BY_ID:
             raise ConfigError(f"Unsupported accelerator_pref '{accelerator_pref}'.")
 
-        if dataset_id is not None:
-            ds = await self.repos.datasets.get(dataset_id)
-            if ds is None:
-                raise NotFoundError(f"Dataset '{dataset_id}' not found.")
+        if dataset_id is None and expected_dataset_sha256 is not None:
+            raise ConfigError("expected_dataset_sha256 requires dataset_id.")
 
         payload_dict = _validate_and_normalize_payload(
             job_type, payload, dataset_id=dataset_id
@@ -331,38 +373,89 @@ class BatchSchedulerService:
             job_type=job_type,
             accelerator_pref=acc,
             dataset_id=dataset_id,
+            expected_dataset_sha256=expected_dataset_sha256,
             priority=norm_priority,
             max_retries=norm_retries,
             estimated_cu=float(estimated_cu),
             payload=payload_dict,
         )
 
-        job, is_existing = await self.repos.batch_jobs.create_idempotent(
-            {
-                "owner": owner,
-                "provider_scope": self.provider_scope,
-                "dataset_id": dataset_id,
-                "name": clean_name,
-                "job_type": job_type,
-                "payload": payload_dict,
-                "accelerator_pref": acc,
-                "estimated_cu": estimated_cu,
-                "priority": norm_priority,
-                "max_retries": norm_retries,
-                "status": "QUEUED",
-                "request_key": request_key,
-                "request_fingerprint": fingerprint,
-            }
-        )
-        if is_existing:
-            stored_fp = job.get("request_fingerprint")
-            if job.get("owner") != owner or (stored_fp and stored_fp != fingerprint):
-                raise ProviderError(
-                    f"Job Idempotency-Key '{request_key}' already exists with different parameters.",
-                    code="idempotency_conflict",
-                    status_code=409,
+        # BE-P1-08: Check idempotency BEFORE validating expected_dataset_sha256 against mutable dataset HEAD
+        # so idempotent retries succeed even after subsequent dataset edits/renames!
+        dataset_snapshot_sha256: str | None = None
+        async with self.repos.db.transaction(immediate=True) as conn:
+            if request_key:
+                existing = await self.repos.batch_jobs.find_idempotent(
+                    request_key,
+                    owner=owner,
+                    provider_scope=self.provider_scope,
+                    conn=conn,
                 )
-            return job
+                if existing is not None:
+                    stored_fp = existing.get("request_fingerprint")
+                    if existing.get("owner") != owner or (stored_fp and stored_fp != fingerprint):
+                        raise ProviderError(
+                            f"Job Idempotency-Key '{request_key}' already exists with different parameters.",
+                            code="idempotency_conflict",
+                            status_code=409,
+                        )
+                    return existing
+
+            if dataset_id is not None:
+                async with conn.execute("SELECT * FROM datasets WHERE id = ?", (dataset_id,)) as cur:
+                    ds_row = await cur.fetchone()
+                ds = self.repos.datasets.decode(dict(ds_row) if ds_row is not None else None)
+                if ds is None:
+                    raise NotFoundError(f"Dataset '{dataset_id}' not found.")
+                actual_sha = str(ds.get("sha256") or "")
+                if expected_dataset_sha256 is not None and actual_sha != str(expected_dataset_sha256):
+                    raise DatasetConflictError(
+                        current=ds,
+                        message=(
+                            f"Dataset '{dataset_id}' changed since preview "
+                            f"(expected sha256 {expected_dataset_sha256[:12]}, actual {actual_sha[:12]})."
+                        ),
+                    )
+                snap = await self.repos.dataset_snapshots.put(
+                    str(ds.get("content_text") or ""),
+                    sha256=actual_sha or None,
+                    line_count=int(ds.get("row_count") or 0),
+                    conn=conn,
+                )
+                dataset_snapshot_sha256 = str(snap["sha256"])
+                # Snapshot immutable dataset metadata into job payload at enqueue time
+                payload_dict = dict(payload_dict)
+                payload_dict["dataset_format"] = str(ds.get("format") or "alpaca")
+                payload_dict["dataset_name"] = str(ds.get("name") or "dataset")
+
+            job, is_existing = await self.repos.batch_jobs.create_idempotent(
+                {
+                    "owner": owner,
+                    "provider_scope": self.provider_scope,
+                    "dataset_id": dataset_id,
+                    "dataset_snapshot_sha256": dataset_snapshot_sha256,
+                    "name": clean_name,
+                    "job_type": job_type,
+                    "payload": payload_dict,
+                    "accelerator_pref": acc,
+                    "estimated_cu": estimated_cu,
+                    "priority": norm_priority,
+                    "max_retries": norm_retries,
+                    "status": "QUEUED",
+                    "request_key": request_key,
+                    "request_fingerprint": fingerprint,
+                },
+                conn=conn,
+            )
+            if is_existing:
+                stored_fp = job.get("request_fingerprint")
+                if job.get("owner") != owner or (stored_fp and stored_fp != fingerprint):
+                    raise ProviderError(
+                        f"Job Idempotency-Key '{request_key}' already exists with different parameters.",
+                        code="idempotency_conflict",
+                        status_code=409,
+                    )
+                return job
 
         await self.events.publish(
             level="info",
@@ -381,8 +474,9 @@ class BatchSchedulerService:
         priority: int | None = None,
         name: str | None = None,
         accelerator_pref: str | None = None,
+        expected_progress_seq: int | None = None,
     ) -> dict[str, Any]:
-        job = await self.repos.batch_jobs.get(job_id)
+        job = await self.repos.batch_jobs.get(job_id, provider_scope=self.provider_scope)
         if job is None:
             raise NotFoundError(f"Job '{job_id}' not found.")
         updates: dict[str, Any] = {}
@@ -399,8 +493,22 @@ class BatchSchedulerService:
                 raise ConfigError(f"Unsupported accelerator_pref '{accelerator_pref}'.")
             updates["accelerator_pref"] = acc
 
-        updated = await self.repos.batch_jobs.update(job_id, updates)
-        assert updated is not None
+        updated = await self.repos.batch_jobs.update(
+            job_id,
+            updates,
+            expected_progress_seq=expected_progress_seq,
+            provider_scope=self.provider_scope,
+        )
+        if updated is None:
+            current = await self.repos.batch_jobs.get(job_id, provider_scope=self.provider_scope)
+            if current is None:
+                raise NotFoundError(f"Job '{job_id}' not found.")
+            raise RevisionConflictError(
+                int(expected_progress_seq or 0),
+                int(current.get("progress_seq") or 0),
+                current=current,
+                resource="job",
+            )
         # Round 7 P1-18: Re-evaluate drain-owned workers whenever job accelerator_pref/priority changes!
         if accelerator_pref is not None:
             await self._maybe_drain_stop()
@@ -409,8 +517,8 @@ class BatchSchedulerService:
     async def cancel_job(self, job_id: str) -> dict[str, Any]:
         task_to_join: asyncio.Task[Any] | None = None
         did_cancel = False
-        async with self._get_job_lock(job_id):
-            job = await self.repos.batch_jobs.get(job_id)
+        async with self._job_lock_registry.lock(job_id):
+            job = await self.repos.batch_jobs.get(job_id, provider_scope=self.provider_scope)
             if job is None:
                 raise NotFoundError(f"Job '{job_id}' not found.")
             if job["status"] == "SUCCEEDED":
@@ -429,10 +537,23 @@ class BatchSchedulerService:
                         "worker_id": None,
                         "error": "Cancelled by user",
                     },
-                    expected_status=("QUEUED", "WAITING_GPU", "RUNNING", "PAUSED", "FAILED"),
+                    expected_status=(
+                        "QUEUED",
+                        "WAITING_GPU",
+                        "RUNNING",
+                        "CANCELLING",
+                        "PAUSED",
+                        "FAILED",
+                        "BLOCKED_QUOTA",
+                        "RETRYABLE",
+                        "RECOVERING",
+                        "RECOVERY_PENDING",
+                        "VERIFYING_ARTIFACT",
+                    ),
+                    provider_scope=self.provider_scope,
                 )
                 if updated is None:
-                    latest = await self.repos.batch_jobs.get(job_id)
+                    latest = await self.repos.batch_jobs.get(job_id, provider_scope=self.provider_scope)
                     assert latest is not None
                     return latest
                 did_cancel = True
@@ -457,8 +578,8 @@ class BatchSchedulerService:
         return updated
 
     async def retry_job(self, job_id: str) -> dict[str, Any]:
-        async with self._get_job_lock(job_id):
-            job = await self.repos.batch_jobs.get(job_id)
+        async with self._job_lock_registry.lock(job_id):
+            job = await self.repos.batch_jobs.get(job_id, provider_scope=self.provider_scope)
             if job is None:
                 raise NotFoundError(f"Job '{job_id}' not found.")
             # Atomic conditional transition (never clobbers a concurrently claimed RUNNING job!)
@@ -478,7 +599,18 @@ class BatchSchedulerService:
                     "started_at": None,
                     "finished_at": None,
                 },
-                expected_status=("FAILED", "CANCELLED", "SUCCEEDED", "PAUSED", "WAITING_GPU", "QUEUED"),
+                expected_status=(
+                    "FAILED",
+                    "CANCELLED",
+                    "SUCCEEDED",
+                    "PAUSED",
+                    "WAITING_GPU",
+                    "QUEUED",
+                    "RETRYABLE",
+                    "BLOCKED_QUOTA",
+                    "RECOVERY_PENDING",
+                ),
+                provider_scope=self.provider_scope,
             )
             if updated is None:
                 raise ProviderError(
@@ -496,31 +628,46 @@ class BatchSchedulerService:
         return updated
 
     async def delete_job(self, job_id: str) -> bool:
-        job = await self.repos.batch_jobs.get(job_id)
+        job = await self.repos.batch_jobs.get(job_id, provider_scope=self.provider_scope)
         if job is None:
             return False
-        if job["status"] == "RUNNING":
+        if job["status"] in {"RUNNING", "CANCELLING"}:
             await self.cancel_job(job_id)
-        async with self._get_job_lock(job_id):
+        async with self._job_lock_registry.lock(job_id):
             deleted = await self.repos.batch_jobs.delete(
-                job_id, exclude_statuses=("RUNNING",)
+                job_id,
+                exclude_statuses=("RUNNING", "CANCELLING"),
+                provider_scope=self.provider_scope,
             )
         if deleted:
             await self._maybe_drain_stop()
         return deleted
 
     async def control(
-        self, *, action: str, auto_stop_on_drain: bool | None = None
+        self,
+        *,
+        action: str,
+        auto_stop_on_drain: bool | None = None,
+        expected_revision: int | None = None,
+        require_revision: bool = False,
     ) -> dict[str, Any]:
         if action == "pause":
-            await self.repos.settings.patch({"queue_paused": True})
+            updated_settings = await self.repos.settings.patch(
+                {"queue_paused": True},
+                expected_revision=expected_revision,
+                require_revision=require_revision,
+            )
             await self.events.publish(
                 level="info",
                 event_type="queue.paused",
                 message="Batch queue paused by user",
             )
         elif action == "resume":
-            await self.repos.settings.patch({"queue_paused": False})
+            updated_settings = await self.repos.settings.patch(
+                {"queue_paused": False},
+                expected_revision=expected_revision,
+                require_revision=require_revision,
+            )
             await self.events.publish(
                 level="info",
                 event_type="queue.resumed",
@@ -529,7 +676,11 @@ class BatchSchedulerService:
         elif action == "toggle_auto_stop":
             current = bool(await self.repos.settings.get_value("auto_stop_on_drain", True))
             new_val = (not current) if auto_stop_on_drain is None else bool(auto_stop_on_drain)
-            await self.repos.settings.patch({"auto_stop_on_drain": new_val})
+            updated_settings = await self.repos.settings.patch(
+                {"auto_stop_on_drain": new_val},
+                expected_revision=expected_revision,
+                require_revision=require_revision,
+            )
             await self.events.publish(
                 level="info",
                 event_type="queue.auto_stop_toggled",
@@ -539,12 +690,22 @@ class BatchSchedulerService:
             if new_val:
                 await self._maybe_drain_stop()
         elif action == "drain_now":
-            await self.repos.settings.patch({"queue_paused": False})
-            asyncio.create_task(self.process_once(auto_start_gpu=False))
+            updated_settings = await self.repos.settings.patch(
+                {"queue_paused": False},
+                expected_revision=expected_revision,
+                require_revision=require_revision,
+            )
+            drain_task = asyncio.create_task(
+                self.process_once(auto_start_gpu=False), name="scheduler-drain-now"
+            )
+            self._drain_tasks.add(drain_task)
+            drain_task.add_done_callback(self._drain_tasks.discard)
         else:
             raise ConfigError(f"Unsupported queue control action: {action}")
 
-        return await self.get_queue_summary()
+        summary = await self.get_queue_summary()
+        summary["revision"] = int(updated_settings.get("revision") or 1)
+        return summary
 
     @staticmethod
     def _compatible_prefs_for_gpu(session_accelerator: str) -> list[str]:
@@ -564,16 +725,77 @@ class BatchSchedulerService:
     ) -> dict[str, Any]:
         """Atomically claim and run at most one owner-compatible job on a managed GPU, then drain safely."""
         async with self._run_lock:
+            lock_fn = getattr(self.sessions, "get_emergency_lock_state", None)
+            if callable(lock_fn):
+                lock_state = await lock_fn()
+                if lock_state.get("emergency_stop_locked"):
+                    return {"ran": False, "reason": "emergency_stop_locked", "drained_stopped": False}
             runtime_settings = await self.repos.settings.get_all()
             if bool(runtime_settings.get("queue_paused", False)):
                 return {"ran": False, "reason": "paused", "drained_stopped": False}
 
-            peek_job = await self.repos.batch_jobs.next_runnable(
-                provider_scope=self.provider_scope
+            auth_mode = str(getattr(self.settings, "auth_mode", "none") or "none").strip().lower()
+            raw_fwd_admins = getattr(
+                self.settings,
+                "forward_auth_admin_users",
+                os.environ.get("COLAB_FORWARD_AUTH_ADMIN_USERS", ""),
             )
-            if peek_job is None:
-                drained = await self._maybe_drain_stop()
-                return {"ran": False, "reason": "empty", "drained_stopped": drained}
+            if isinstance(raw_fwd_admins, str):
+                fwd_admins = {p.strip() for p in raw_fwd_admins.split(",") if p.strip()}
+            else:
+                fwd_admins = {str(p).strip() for p in (raw_fwd_admins or ()) if str(p).strip()}
+
+            # Gate on owner's core quota projection without cross-owner HoL blocking (BE-P1-08):
+            # mark quota-blocked owners' jobs BLOCKED_QUOTA and continue inspecting other owners' eligible jobs in the same tick!
+            blocked_owners_seen: set[str] = set()
+            peek_job: dict[str, Any] | None = None
+            peek_is_admin = False
+            while True:
+                cand_job = await self.repos.batch_jobs.next_runnable(
+                    provider_scope=self.provider_scope
+                )
+                if cand_job is None:
+                    drained = await self._maybe_drain_stop()
+                    return {
+                        "ran": False,
+                        "reason": "blocked_quota" if blocked_owners_seen else "empty",
+                        "drained_stopped": drained,
+                    }
+
+                cand_owner = str(cand_job.get("owner") or "local")
+                cand_is_admin = (
+                    auth_mode == "none"
+                    or (auth_mode == "token" and cand_owner in {"token-user", "local"})
+                    or (auth_mode == "forward_auth" and cand_owner in fwd_admins)
+                )
+                owner_quota = await self.repos.user_quotas.get_profile(cand_owner)
+                if (owner_quota is None and auth_mode != "none" and not cand_is_admin) or (
+                    owner_quota is not None
+                    and (
+                        not owner_quota.compute_enabled
+                        or (
+                            owner_quota.expires_at_ms is not None
+                            and now_ms() >= int(owner_quota.expires_at_ms)
+                        )
+                    )
+                ):
+                    if cand_owner in blocked_owners_seen:
+                        return {"ran": False, "reason": "blocked_quota", "drained_stopped": False}
+                    blocked_owners_seen.add(cand_owner)
+                    await self.repos.batch_jobs.block_owner_queued_jobs(
+                        cand_owner,
+                        reason=(
+                            "Owner has no enabled compute quota grant"
+                            if owner_quota is None
+                            else "Owner compute paused or quota expired"
+                        ),
+                        provider_scope=self.provider_scope,
+                    )
+                    continue
+
+                peek_job = cand_job
+                peek_is_admin = cand_is_admin
+                break
 
             # HARD INVARIANT (P0-09 & Security P0-01): NEVER schedule on quarantined external sessions,
             # and `claim_next_runnable` atomically enforces session RUNNING + owner match (or shared_worker=1)!
@@ -591,7 +813,7 @@ class BatchSchedulerService:
                 if not (sess.get("allow_scheduler") or sess.get("shared_worker")):
                     continue
                 compat = self._compatible_prefs_for_gpu(str(sess["accelerator"]))
-                async with self.sessions.get_lock(sess["id"]):
+                async with self.sessions._session_lock_registry.lock(sess["id"]):
                     claimed = await self.repos.batch_jobs.claim_next_runnable(
                         worker_id=self._worker_id,
                         attempt_id=attempt_id,
@@ -612,10 +834,11 @@ class BatchSchedulerService:
                         confirmed=True,
                         owner=peek_job["owner"],
                         allow_scheduler=True,
+                        is_admin=peek_is_admin,
                     )
                     sess = start_res["session"]
                     compat = self._compatible_prefs_for_gpu(str(sess["accelerator"]))
-                    async with self.sessions.get_lock(sess["id"]):
+                    async with self.sessions._session_lock_registry.lock(sess["id"]):
                         claimed_job = await self.repos.batch_jobs.claim_next_runnable(
                             worker_id=self._worker_id,
                             attempt_id=attempt_id,
@@ -631,6 +854,7 @@ class BatchSchedulerService:
                             peek_job["id"],
                             {"status": "WAITING_GPU"},
                             expected_status="QUEUED",
+                            provider_scope=self.provider_scope,
                         )
                     # Round 7 P1-18: Drain any running drain-owned workers whose compatible work is now empty!
                     drained = await self._maybe_drain_stop()
@@ -667,9 +891,29 @@ class BatchSchedulerService:
                         raise ConfigError(f"Out-of-range payload.timeout_s: {raw_t!r}")
                     effective_timeout = t_val
 
-                # Attach dataset content + format for real LoRA fine-tuning jobs (Product P0-02!)
+                # Attach IMMUTABLE dataset content strictly from `dataset_snapshots` (Section 5.4 / P1-09)!
+                # Editing the mutable `datasets` row after enqueue can NEVER mutate a queued job's input!
                 exec_job = dict(job)
-                if job.get("dataset_id"):
+                exec_job["payload"] = dict(payload)
+                snap_sha = job.get("dataset_snapshot_sha256")
+                if snap_sha:
+                    snap = await self.repos.dataset_snapshots.get(str(snap_sha))
+                    if snap is None:
+                        raise ConfigError(
+                            f"Immutable dataset snapshot '{snap_sha}' is missing for job '{job_id}'."
+                        )
+                    exec_job["_dataset_content"] = str(snap.get("content_text") or "")
+                    exec_job["_dataset_sha256"] = str(snap_sha)
+                    snap_ds_name = payload.get("dataset_name")
+                    snap_ds_format = payload.get("dataset_format")
+                    if job.get("dataset_id") and (not snap_ds_name or not snap_ds_format):
+                        ds_meta = await self.repos.datasets.get(str(job["dataset_id"]))
+                        if ds_meta is not None:
+                            snap_ds_name = snap_ds_name or ds_meta.get("name", "dataset")
+                            snap_ds_format = snap_ds_format or ds_meta.get("format", "alpaca")
+                    exec_job["_dataset_name"] = str(snap_ds_name or "dataset")
+                    exec_job["_dataset_format"] = str(snap_ds_format or "alpaca")
+                elif job.get("dataset_id"):
                     ds = await self.repos.datasets.get(str(job["dataset_id"]))
                     if ds is not None:
                         exec_job["_dataset_content"] = ds.get("content_text", "")
@@ -681,14 +925,32 @@ class BatchSchedulerService:
                     await self.sessions.telemetry.probe_session(session_id)
 
                 # Atomically revalidate attempt & register active task under per-job lock (P1-04 & Security P2-17!)
-                async with self._get_job_lock(job_id):
-                    latest_job = await self.repos.batch_jobs.get(job_id)
+                async with self._job_lock_registry.lock(job_id):
+                    latest_job = await self.repos.batch_jobs.get(job_id, provider_scope=self.provider_scope)
                     latest_sess = await self.repos.sessions.get(session_id)
                     if (
                         latest_job is None
                         or latest_job["status"] != "RUNNING"
                         or latest_job.get("attempt_id") != attempt_id
                     ):
+                        if (
+                            latest_job is not None
+                            and latest_job["status"] == "CANCELLING"
+                            and latest_job.get("attempt_id") == attempt_id
+                        ):
+                            await self.repos.batch_jobs.update(
+                                job_id,
+                                {
+                                    "status": "CANCELLED",
+                                    "finished_at": now_ms(),
+                                    "attempt_id": None,
+                                    "worker_id": None,
+                                    "error": latest_job.get("error") or "Job cancelled before dispatch",
+                                },
+                                expected_status="CANCELLING",
+                                expected_attempt_id=attempt_id,
+                                provider_scope=self.provider_scope,
+                            )
                         return {
                             "ran": False,
                             "job_id": job_id,
@@ -708,6 +970,7 @@ class BatchSchedulerService:
                             },
                             expected_status="RUNNING",
                             expected_attempt_id=attempt_id,
+                            provider_scope=self.provider_scope,
                         )
                         return {
                             "ran": False,
@@ -722,12 +985,22 @@ class BatchSchedulerService:
                     started_ms = now_ms()
 
                     async def _on_progress(pct: float, line: str) -> None:
-                        await self.repos.batch_jobs.update(
+                        upd = await self.repos.batch_jobs.update(
                             job_id,
                             {"progress_pct": min(99.0, pct)},
                             expected_status="RUNNING",
                             expected_attempt_id=attempt_id,
+                            provider_scope=self.provider_scope,
                         )
+                        if upd is None:
+                            cur_j = await self.repos.batch_jobs.get(
+                                job_id, provider_scope=self.provider_scope
+                            )
+                            if cur_j is not None and cur_j["status"] in {"CANCELLING", "CANCELLED"}:
+                                active_t = self._active_job_task
+                                if active_t is not None and not active_t.done():
+                                    active_t.cancel()
+                            return
                         await self.repos.batch_jobs.append_log(
                             job_id, line + "\n", expected_attempt_id=attempt_id
                         )
@@ -749,7 +1022,55 @@ class BatchSchedulerService:
                     payload={"job_id": job_id, "session_id": session_id, "attempt_id": attempt_id},
                 )
 
-                res = await asyncio.wait_for(self._active_job_task, timeout=effective_timeout)
+                # Cooperative DB cancellation watcher: cancels active provider task immediately
+                # if stop_session() / admin owner-terminate flips status -> CANCELLING (BE-P0-09).
+                async def _watch_cancelling() -> None:
+                    while self._active_job_task is not None and not self._active_job_task.done():
+                        await asyncio.sleep(0.15)
+                        cur_j = await self.repos.batch_jobs.get(
+                            job_id, provider_scope=self.provider_scope
+                        )
+                        if cur_j is not None and cur_j["status"] in {"CANCELLING", "CANCELLED"}:
+                            if self._active_job_task is not None and not self._active_job_task.done():
+                                self._active_job_task.cancel()
+                            return
+
+                cancel_watcher = asyncio.create_task(
+                    _watch_cancelling(), name=f"job-cancel-watch-{job_id[:8]}"
+                )
+                try:
+                    res = await asyncio.wait_for(self._active_job_task, timeout=effective_timeout)
+                finally:
+                    cancel_watcher.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await cancel_watcher
+
+                # If external stop_session/admin-terminate marked CANCELLING while provider finished,
+                # honor cancellation deterministically instead of stranding in CANCELLING!
+                post_job = await self.repos.batch_jobs.get(
+                    job_id, provider_scope=self.provider_scope
+                )
+                if post_job is not None and post_job["status"] == "CANCELLING":
+                    await self.repos.batch_jobs.update(
+                        job_id,
+                        {
+                            "status": "CANCELLED",
+                            "finished_at": now_ms(),
+                            "attempt_id": None,
+                            "worker_id": None,
+                            "error": post_job.get("error") or "Job cancelled while running",
+                        },
+                        expected_status=("RUNNING", "CANCELLING"),
+                        expected_attempt_id=attempt_id,
+                        provider_scope=self.provider_scope,
+                    )
+                    drained = await self._maybe_drain_stop(session_id=session_id)
+                    return {
+                        "ran": True,
+                        "job_id": job_id,
+                        "success_reported": False,
+                        "drained_stopped": drained,
+                    }
 
                 # Round 9 Product P0-02: Real CLI flagship jobs MUST produce verified deliverable archives!
                 if (
@@ -851,6 +1172,7 @@ class BatchSchedulerService:
                         },
                         expected_status="RUNNING",
                         expected_attempt_id=attempt_id,
+                        provider_scope=self.provider_scope,
                     )
                     if completed is not None:
                         success_reported = True
@@ -887,6 +1209,7 @@ class BatchSchedulerService:
                             },
                             expected_status="RUNNING",
                             expected_attempt_id=attempt_id,
+                            provider_scope=self.provider_scope,
                         )
                         if updated is not None:
                             await self.events.publish(
@@ -909,6 +1232,7 @@ class BatchSchedulerService:
                             },
                             expected_status="RUNNING",
                             expected_attempt_id=attempt_id,
+                            provider_scope=self.provider_scope,
                         )
                         if updated is not None:
                             await self.events.publish(
@@ -921,9 +1245,12 @@ class BatchSchedulerService:
                             )
 
             except asyncio.CancelledError:
-                # Round 8 P1-04: Cancel & join provider task to completion even under repeated CancelledError!
+                # Round 8 P1-04 & BE-P0-09: Cancel & join provider task, then finalize RUNNING|CANCELLING cleanly!
                 await self._cancel_and_join_task(self._active_job_task)
-                if self._shutting_down:
+                cur_cancel = await self.repos.batch_jobs.get(
+                    job_id, provider_scope=self.provider_scope
+                )
+                if self._shutting_down and (cur_cancel is None or cur_cancel["status"] != "CANCELLING"):
                     await self.repos.batch_jobs.update(
                         job_id,
                         {
@@ -934,6 +1261,7 @@ class BatchSchedulerService:
                         },
                         expected_status="RUNNING",
                         expected_attempt_id=attempt_id,
+                        provider_scope=self.provider_scope,
                     )
                     raise
 
@@ -944,11 +1272,15 @@ class BatchSchedulerService:
                         "finished_at": now_ms(),
                         "attempt_id": None,
                         "worker_id": None,
-                        "error": "Job execution cancelled",
+                        "error": (cur_cancel.get("error") if cur_cancel else None)
+                        or "Job execution cancelled",
                     },
-                    expected_status="RUNNING",
+                    expected_status=("RUNNING", "CANCELLING"),
                     expected_attempt_id=attempt_id,
+                    provider_scope=self.provider_scope,
                 )
+                if self._shutting_down:
+                    raise
                 drained = await self._maybe_drain_stop(session_id=session_id)
                 return {
                     "ran": True,
@@ -958,40 +1290,80 @@ class BatchSchedulerService:
                 }
 
             except (asyncio.TimeoutError, Exception) as exc:
-                # Round 8 P1-04: Also cancel & join provider task on timeout OR pre-await errors
-                # (e.g., events.publish("job.started") failing AFTER _active_job_task was spawned)!
+                # Round 8 P1-04 & BE-P0-09: Cancel & join provider task; if already CANCELLING finalize CANCELLED!
                 await self._cancel_and_join_task(self._active_job_task)
-                fatal_execution_error = True
-                err_msg = (
-                    f"Job timed out after {effective_timeout:.0f}s"
-                    if isinstance(exc, asyncio.TimeoutError)
-                    else str(exc)
+                cur_err_job = await self.repos.batch_jobs.get(
+                    job_id, provider_scope=self.provider_scope
                 )
-                await self.repos.batch_jobs.update(
-                    job_id,
-                    {
-                        "status": "FAILED",
-                        "finished_at": now_ms(),
-                        "exit_code": -1,
-                        "attempt_id": None,
-                        "worker_id": None,
-                        "error": err_msg,
-                    },
-                    expected_status="RUNNING",
-                    expected_attempt_id=attempt_id,
-                )
-                with contextlib.suppress(Exception):
-                    await self.events.publish(
-                        level="error",
-                        event_type="job.execution_error",
-                        entity_id=job_id,
-                        owner=job_owner,
-                        message=f"Execution failure in '{job['name']}': {err_msg}; releasing GPU runtime for CU safety",
-                        payload={"job_id": job_id, "error": err_msg},
+                if cur_err_job is not None and cur_err_job["status"] == "CANCELLING":
+                    await self.repos.batch_jobs.update(
+                        job_id,
+                        {
+                            "status": "CANCELLED",
+                            "finished_at": now_ms(),
+                            "attempt_id": None,
+                            "worker_id": None,
+                            "error": cur_err_job.get("error") or "Job cancelled while running",
+                        },
+                        expected_status=("RUNNING", "CANCELLING"),
+                        expected_attempt_id=attempt_id,
+                        provider_scope=self.provider_scope,
                     )
+                else:
+                    fatal_execution_error = True
+                    err_msg = (
+                        f"Job timed out after {effective_timeout:.0f}s"
+                        if isinstance(exc, asyncio.TimeoutError)
+                        else str(exc)
+                    )
+                    await self.repos.batch_jobs.update(
+                        job_id,
+                        {
+                            "status": "FAILED",
+                            "finished_at": now_ms(),
+                            "exit_code": -1,
+                            "attempt_id": None,
+                            "worker_id": None,
+                            "error": err_msg,
+                        },
+                        expected_status=("RUNNING", "CANCELLING"),
+                        expected_attempt_id=attempt_id,
+                        provider_scope=self.provider_scope,
+                    )
+                    with contextlib.suppress(Exception):
+                        await self.events.publish(
+                            level="error",
+                            event_type="job.execution_error",
+                            entity_id=job_id,
+                            owner=job_owner,
+                            message=f"Execution failure in '{job['name']}': {err_msg}; releasing GPU runtime for CU safety",
+                            payload={"job_id": job_id, "error": err_msg},
+                        )
             finally:
                 if self._active_job_task is not None and not self._active_job_task.done():
                     await self._cancel_and_join_task(self._active_job_task)
+                with contextlib.suppress(Exception):
+                    final_check = await self.repos.batch_jobs.get(
+                        job_id, provider_scope=self.provider_scope
+                    )
+                    if (
+                        final_check is not None
+                        and final_check["status"] == "CANCELLING"
+                        and final_check.get("attempt_id") == attempt_id
+                    ):
+                        await self.repos.batch_jobs.update(
+                            job_id,
+                            {
+                                "status": "CANCELLED",
+                                "finished_at": now_ms(),
+                                "attempt_id": None,
+                                "worker_id": None,
+                                "error": final_check.get("error") or "Job cancelled while running",
+                            },
+                            expected_status="CANCELLING",
+                            expected_attempt_id=attempt_id,
+                            provider_scope=self.provider_scope,
+                        )
                 self._active_job_id = None
                 self._active_attempt_id = None
                 self._active_job_task = None
@@ -1038,8 +1410,7 @@ class BatchSchedulerService:
         any_stopped = False
         for cand in candidates:
             target_sid = cand["id"]
-            lock = self.sessions.get_lock(target_sid)
-            async with lock:
+            async with self.sessions._session_lock_registry.lock(target_sid):
                 sess = await self.repos.sessions.get(target_sid)
                 if (
                     sess is None
@@ -1154,6 +1525,12 @@ class BatchSchedulerService:
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await self._task
             self._task = None
+        for dt in list(self._drain_tasks):
+            if not dt.done():
+                dt.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await dt
+        self._drain_tasks.clear()
 
     async def _run_loop(self) -> None:
         interval = max(0.5, float(self.settings.scheduler_interval_s))

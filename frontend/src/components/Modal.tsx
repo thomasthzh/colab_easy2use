@@ -1,7 +1,9 @@
 import React, { useEffect, useId, useRef } from 'react';
+import { createPortal } from 'react-dom';
 import { X } from 'lucide-react';
 import {
   FOCUSABLE_SELECTOR,
+  isFocusableVisible,
   isTopmostModalLayer,
   pushModalLayer,
   removeModalLayer,
@@ -20,6 +22,10 @@ interface ModalProps {
   footer?: React.ReactNode;
 }
 
+/**
+ * Portal Modal with z-modal (50 > z-toast 45), #app-shell[inert],
+ * rAF cancel-first focus routing, and zero decorative blur.
+ */
 export const Modal: React.FC<ModalProps> = ({
   open,
   onClose,
@@ -46,22 +52,27 @@ export const Modal: React.FC<ModalProps> = ({
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
     pushModalLayer(modalLayerId);
 
-    const focusTimer = window.setTimeout(() => {
+    let rafId = window.requestAnimationFrame(() => {
       if (!isTopmostModalLayer(modalLayerId)) return;
       const container = dialogRef.current;
       if (!container) return;
-      const preferred = container.querySelector<HTMLElement>('[data-autofocus="true"]');
-      if (preferred) {
+      // Cancel-first focus priority: explicit data-autofocus -> cancel/close button -> first focusable
+      const preferred =
+        container.querySelector<HTMLElement>('[data-autofocus="true"]') ??
+        container.querySelector<HTMLElement>('[data-cancel-focus="true"]');
+      if (preferred && isFocusableVisible(preferred)) {
         preferred.focus();
         return;
       }
-      const focusables = container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR);
+      const focusables = Array.from(
+        container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)
+      ).filter(isFocusableVisible);
       if (focusables[0]) {
         focusables[0].focus();
       } else {
         container.focus();
       }
-    }, 10);
+    });
 
     const handleKeyDown = (e: KeyboardEvent) => {
       if (!isTopmostModalLayer(modalLayerId)) return;
@@ -80,21 +91,23 @@ export const Modal: React.FC<ModalProps> = ({
 
     window.addEventListener('keydown', handleKeyDown, true);
     return () => {
-      window.clearTimeout(focusTimer);
+      window.cancelAnimationFrame(rafId);
+      rafId = 0;
       window.removeEventListener('keydown', handleKeyDown, true);
       removeModalLayer(modalLayerId);
       const toRestore = previousActiveRef.current;
       if (toRestore && typeof toRestore.focus === 'function' && document.contains(toRestore)) {
-        window.setTimeout(() => toRestore.focus(), 0);
+        window.requestAnimationFrame(() => toRestore.focus());
       }
     };
   }, [open, modalLayerId]);
 
-  if (!open) return null;
+  if (!open || typeof document === 'undefined') return null;
 
-  return (
+  return createPortal(
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5 bg-black/70 backdrop-blur-xs"
+      style={{ zIndex: 'var(--z-modal, 50)' }}
+      className="fixed inset-0 flex items-center justify-center p-3 sm:p-5 bg-black/75"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget && isTopmostModalLayer(modalLayerId)) {
           onClose();
@@ -110,13 +123,17 @@ export const Modal: React.FC<ModalProps> = ({
         aria-describedby={subtitle ? descId : undefined}
         tabIndex={-1}
         data-testid={testId}
-        className={`lab-surface w-full ${maxWidthClass} max-h-[90dvh] flex flex-col rounded-xl overflow-hidden`}
+        className={`lab-panel w-full ${maxWidthClass} max-h-[90dvh] flex flex-col overflow-hidden`}
+        style={{ borderRadius: 'var(--radius-modal, 12px)' }}
       >
-        <div className="flex items-start justify-between gap-3 px-4 sm:px-5 py-3.5 border-b">
+        <div
+          className="flex items-start justify-between gap-3 px-4 sm:px-5 py-3.5"
+          style={{ borderBottom: '1px solid var(--border-subtle)' }}
+        >
           <div className="min-w-0 flex-1">
             <h2
               id={titleId}
-              className="text-base sm:text-lg font-semibold text-lab-primary break-anywhere"
+              className="text-base font-semibold text-lab-primary break-anywhere"
             >
               {title}
             </h2>
@@ -134,7 +151,7 @@ export const Modal: React.FC<ModalProps> = ({
             onClick={onClose}
             aria-label={closeLabel}
             data-testid={`${testId}-close`}
-            className="btn-surface min-h-11 min-w-11 inline-flex items-center justify-center rounded-lg shrink-0"
+            className="lab-btn lab-btn-ghost min-h-11 min-w-11 p-0 shrink-0"
           >
             <X className="w-4 h-4" />
           </button>
@@ -143,11 +160,18 @@ export const Modal: React.FC<ModalProps> = ({
         <div className="p-4 sm:p-5 overflow-y-auto flex-1 space-y-4 min-w-0">{children}</div>
 
         {footer && (
-          <div className="px-4 sm:px-5 py-3.5 border-t flex flex-wrap items-center justify-end gap-2.5 bg-black/10">
+          <div
+            className="px-4 sm:px-5 py-3.5 flex flex-wrap items-center justify-end gap-2.5"
+            style={{
+              borderTop: '1px solid var(--border-subtle)',
+              backgroundColor: 'var(--bg-elevated)',
+            }}
+          >
             {footer}
           </div>
         )}
       </div>
-    </div>
+    </div>,
+    document.body
   );
 };

@@ -1,229 +1,188 @@
 # colab_easy2use
 
-**Self-hosted visual control plane, 0-CU AI Learning Studio, and Compute Unit (CU) Juicer for Google Colab.**
+**Understand first. Compute with intent.**  
+**Self-hosted visual control plane, 0-CU AI Learning Studio, and integer-μCU Compute Unit Planner for Google Colab.**
 
-**自托管 Google Colab 可视化控制平面、零算力消耗（0-CU）AI 学习实验室与算力榨汁机（CU Juicer）。**
+**先理解，再计算；每一次算力消费，都有明确的实验理由。**  
+**自托管 Google Colab 可视化控制平面、零算力消耗（0-CU）AI 学习实验室与整数 μCU 算力成本规划工作台。**
 
-`License: MIT` · `Python 3.11+` · `React 19 + Vite + Tailwind v4` · `Zero External CDN`
-
----
-
-## Overview / 项目简介
-
-`colab_easy2use` turns `google-colab-cli` into a fast, budget-safe, self-hosted web workbench. It prevents accidental Compute Unit (CU) burn with atomic SQLite budget guards and a dual-signal GPU watchdog, automates multi-port SSH tunneling for popular AI WebUIs, schedules overnight batch jobs that shut down the GPU when drained, and includes an interactive **0-CU AI Learning Studio** so beginners can master LoRA, quantization, diffusion, and JSONL datasets before spending a single Compute Unit.
-
-`colab_easy2use` 将 `google-colab-cli` 封装为安全、可控、开箱即用的自托管 Web 工作台：通过 SQLite 原子预算闸门与双信号智能看门狗防止算力空烧，一键托管热门 AI 工具的 SSH 反向代理隧道，提供支持队列排空自动关机的过夜批处理调度器，并内置 **0-CU AI 学习实验室**，让你在不消耗任何算力单位的前提下直观掌握 LoRA、量化显存估算、扩散采样与数据集校验。
+`Version: 2.1.0` · `License: MIT` · `Python 3.12+` · `React 19 + Vite + Tailwind v4` · `Zero External CDN`
 
 ---
 
-## Architecture / 系统架构
+## 30-Second Quick Start (Zero-CU Mock Mode) / 30 秒零算力快速启动
 
-```text
-+-----------------------------------------------------------------------------+
-|  Browser SPA (React 19 + TS + Tailwind v4, Dark/Light, ZH/EN, Zero CDN)     |
-|  Cockpit (/) | Tools (/tools) | Queue (/queue) | Learn (/learn) | Analytics |
-+------------------------------------+----------------------------------------+
-                                     | REST / SSE / WebSocket
-                                     v
-+-----------------------------------------------------------------------------+
-|  FastAPI Control Plane (`colab_easy2use`)                                   |
-|  +-----------------------------------------------------------------------+  |
-|  | Pluggable Auth Middleware: none | token | forward_auth | plugin       |  |
-|  |   - HTTP Auth + Pre-Accept WebSocket Auth (4401 / 4403)               |  |
-|  +-----------------------------------------------------------------------+  |
-|  | Core Services & Guardrails                                            |  |
-|  |   - Instant Cached State (<30ms) + Background Refresh                 |  |
-|  |   - Atomic Budget Guard (SQLite WAL + BEGIN IMMEDIATE)                |  |
-|  |   - Session Lifecycle (Idempotency-Key + 503 Auto-Fallback)           |  |
-|  |   - Dual-Signal Smart Watchdog (Activity + Fresh nvidia-smi Util)     |  |
-|  |   - Persistent Batch Scheduler (Auto-Stop on Queue Drain)             |  |
-|  |   - Allowlisted Reverse Proxy (/marimo /llama /comfy /webui /files/tb)|  |
-|  +----------------------+---------------------------------+--------------+  |
-|                         |                                 |                 |
-|                         v                                 v                 |
-|        +--------------------------------+   +----------------------------+  |
-|        | SQLite (WAL, 6-table ledger)   |   | SSH Multi-Port Tunnel Sup. |  |
-|        +--------------------------------+   +-------------+--------------+  |
-+-------------------------+---------------------------------+-----------------+
-                          |                                 |
-          +---------------+----------------+                | Loopback Only
-          v                                v                v (18781-18786)
-+--------------------+          +----------------------+  +-------------------+
-| MockColabProvider  |          | CliColabProvider     |  | Colab GPU Runtime |
-| (COLAB_MOCK_MODE=1 |          | (google-colab-cli +  |  | T4/L4/A100/G4/H100|
-|  0 Real CU Burned) |          |  Proxy / Keyring)    |  | Remote WebUIs     |
-+--------------------+          +----------------------+  +-------------------+
-```
-
-For the full schema and REST/SSE/WS contract, see [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
-
----
-
-## 6 Core Capabilities / 六大核心特性
-
-1. **Instant GPU Cockpit & CU Juicer Outcome Translator / 极速 GPU 驾驶舱与算力榨汁机**
-   - `GET /api/v1/state` returns cached balance, active sessions, and 60s telemetry sparklines in `<30ms` while refreshing in the background.
-   - Translates remaining CU balance into tangible outputs (estimated LoRA runs, video clips, image generations, and hours per GPU) across `Economy / Balanced / Fastest` profiles.
-2. **Atomic Budget Guard & Dual-Signal Smart Watchdog / 原子预算防线与双信号智能看门狗**
-   - Zero auto-start on boot; paid launches require explicit confirmation (`confirmed: true`) and support `Idempotency-Key` deduplication.
-   - Daily and per-session CU caps are validated atomically inside SQLite `BEGIN IMMEDIATE` transactions before any provider allocation.
-   - Auto-stop triggers only when **both** HTTP/WS/job inactivity exceeds the threshold **and** fresh `nvidia-smi` GPU utilization stays below `gpu_busy_pct` (stale telemetry resets idle eligibility; active jobs veto shutdown).
-3. **Capacity 503 Auto-Fallback / 503 算力紧缺自动降级切换**
-   - Automatically falls back across compatible GPU tiers (`T4 16GB`, `L4 24GB`, `A100 40GB`, `G4 96GB`, `H100 80GB`) within budget on capacity `503` errors with bounded retries.
-   - Never retries on authentication (`401/403`) or configuration errors.
-4. **High-Star Tool Launchpad with Pre-Flight VRAM Fit / 热门 AI 工具一键部署与显存预检**
-   - Curated catalog for **Marimo** (optional local 0-CU server on `COLAB_MARIMO_PORT`), **LLaMA-Factory**, **ComfyUI** (base WebUI; add LTX-2/custom models & workflows post-launch), **Open WebUI** (base WebUI; pair with your chosen inference backend), **FileBrowser**, and **TensorBoard**.
-   - Computes live Pre-Flight VRAM compatibility (`Fits / Tight / Insufficient / Unknown`) against your selected or active GPU and proxies each tool through allowlisted loopback ports.
-5. **Overnight CU Juicer Batch Queue / 过夜批处理队列与排空自动关机**
-   - SQLite-backed job queue (`lora_finetune`, `comfy_batch`, `hf_download`, `custom_python`) with priority controls, bounded retries, live log streaming, SHA-256 artifact checksums, and **Auto-Stop GPU When Queue Drains**.
-6. **0-CU AI Learning Studio & Visual Dataset Studio / 零算力 AI 学习实验室与数据集工坊**
-   - Interactive LoRA parameter lab, FP16/BF16/INT8/NF4 VRAM calculator, diffusion denoising simulator, and line-by-line Alpaca/ShareGPT/JSONL visual dataset editor — plus two local Marimo notebooks under `notebooks/` that burn **0 CU**.
-
----
-
-## Quick Start / 快速开始
-
-### 1. Instant Zero-CU Demo (Mock Mode) / 零算力本地体验（模拟模式）
-
-Test every UI screen, GPU lifecycle flow, watchdog veto, batch queue, and learning simulator locally without a Google Colab account or any real CU spend:
+Try the entire workbench — Cockpit, 0-CU AI Learning Studio (LoRA / VRAM / Diffusion / JSONL), Tools, Batch Queue, and Analytics — locally with **0 real GPU allocations** and **0 real CU spent**:
 
 ```bash
 git clone <repository-url> colab_easy2use
 cd colab_easy2use
 
-# 1. Build the frontend SPA (Node 22+)
-cd frontend
-npm ci
-npm run build
-cd ..
+# 1. Install backend (Python 3.12+ via uv or pip) and build frontend SPA (Node 22+)
+uv sync --frozen --extra dev --extra e2e
+# Or with pip:
+# python -m venv .venv && source .venv/bin/activate   # Windows: .\.venv\Scripts\Activate.ps1
+# pip install -e ".[dev]"
+(cd frontend && npm ci --ignore-scripts && npm run build:budget)
 
-# 2. Install the Python backend (Python 3.11+)
-python -m venv .venv
-# Linux / macOS:
-source .venv/bin/activate
-# Windows PowerShell:
-# .\.venv\Scripts\Activate.ps1
-
-pip install -e ".[dev]"
-
-# 3. Start in deterministic mock mode (2499.11 simulated CU, bound to 127.0.0.1:8000)
+# 2. Launch in deterministic mock mode (1,000.00 simulated CU, isolated mock DB, 127.0.0.1:8000)
 colab-easy2use serve --mock
 ```
 
-Open `http://127.0.0.1:8000` in your browser. Press `Ctrl+K` / `⌘K` anytime for the command palette, or toggle **Dark / Light** and **ZH / EN** in the header.
+Open **`http://127.0.0.1:8000`** in your browser (`Ctrl+K` / `⌘K` opens the Command Palette; toggle **Light / Dark** and **ZH / EN** in the header).
 
-### 2. Real Google Colab Mode / 连接真实 Google Colab
+---
 
+## Visual Tour (100% Mock Mode · 0 Real CU) / 界面预览
+
+### GPU Cockpit & Integer-μCU Quote Planner
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/cockpit-dark.png">
+  <img alt="colab_easy2use v2.1 GPU Cockpit and Integer microCU Quote Planner" src="docs/assets/cockpit-light.png" width="100%">
+</picture>
+
+### 0-CU AI Learning Studio (LoRA · GiB VRAM · DDIM · JSONL)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/learn-studio-dark.png">
+  <img alt="colab_easy2use v2.1 0-CU AI Learning Studio" src="docs/assets/learn-studio-light.png" width="100%">
+</picture>
+
+---
+
+## Why `colab_easy2use`? / 方案对比
+
+| Dimension | Raw Colab Notebook UI | `google-colab-cli` Only | Hosted Notebook Clouds | `colab_easy2use v2.1` (Self-Hosted) |
+| :--- | :--- | :--- | :--- | :--- |
+| **0-CU Pre-Flight Learning** | None | None | Limited | Built-in 4-Lab 0-CU Studio (LoRA, GiB VRAM, DDIM, JSONL) + `compile` |
+| **Budget & Stop Safety** | Manual tab close (easy burn) | Manual CLI commands | Per-platform billing | Integer μCU atomic SQLite guard, 90s buffer, 3-loop Watchdog, `StopOperation` |
+| **AI WebUI Tunneling** | Ad-hoc ngrok / Cloudflare | Manual SSH port-forward | Vendor-locked | Isolated per-session loopback pool (`20000-29999`), 0 static loopback fallback |
+| **Privacy & Auth** | Google session only | Local OAuth keyring | Third-party SaaS | Pluggable `none \| token \| forward_auth \| plugin`, Zero CDN, Cookie-First |
+
+---
+
+## Architecture / 系统架构
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.svg">
+  <img alt="colab_easy2use v2.1 Self-Hosted Control Plane Architecture" src="docs/assets/architecture-light.svg" width="100%">
+</picture>
+
+- Architecture, Schema v3, `StopOperation`, and API contracts: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
+- Pluggable v2.0 auth & offline backup-participant protocol: [`docs/AUTH_PLUGIN.md`](docs/AUTH_PLUGIN.md)
+- Design System (Solid-Cut C-E Core, WCAG AA, 108/156px Mobile Shell): [`DESIGN.md`](DESIGN.md)
+- Operations, L1/L2 backup/restore transaction log, and 10-code CLI diagnostics: [`docs/RUNBOOK.md`](docs/RUNBOOK.md)
+- Security Policy & Disclosure: [`SECURITY.md`](SECURITY.md)
+
+---
+
+## 6 Core Capabilities / 六大核心特性
+
+1. **Instant GPU Cockpit & Integer-μCU Quote Planner / 极速 GPU 驾驶舱与整数 μCU 算力规划**
+   - `GET /api/v1/state` returns cached balance (redacted for non-admins when `COLAB_EXPOSE_ACCOUNT_BALANCE_TO_USERS=0`), active sessions, and 60s telemetry sparklines in `<30ms`.
+   - `POST /api/v1/gpu/quote` computes exact integer `microCU` (`1 CU = 1,000,000 μCU`) run budget + `stop_buffer_seconds` (default `90s`) with `expected_access_epoch` / `expected_quota_revision` preconditions so **Displayed Quote == Actual Reserved**.
+2. **Atomic Budget Guard, 3-Loop Watchdog Gate & `StopOperation` Truthfulness**
+   - Zero auto-start on boot; paid launches require explicit confirmation (`confirmed: true`) and pass the 3-loop Watchdog health gate (`idle_guard`, `budget_guard`, `cleanup`).
+   - `POST /api/v1/gpu/stop` accepts optional `session_id` (falling back to `session_name`), optional `expected_generation` (returning `409 revision_conflict` when supplied and mismatched), and optional `Idempotency-Key`, returning canonical `StopOperation` (`VERIFIED_STOPPED` only when `all_confirmed_stopped === true && billing_may_continue === false && cleanup_pending_count === 0`).
+3. **Capacity 503 Auto-Fallback (3-State `fallback_chain` + Mode A/B)**
+   - `fallback_chain: null` uses server default policy; `fallback_chain: []` explicitly rejects all fallback GPUs; `auto_fallback: false` disables automatic substitution.
+   - Mode A enforces non-increasing hourly rates (`r_{i+1} <= r_i`); Mode B requires explicit `max_rate_per_hour` cap across `T4 16GB`, `L4 24GB`, `A100 40GB`, `G4 96GB`, and `H100 80GB`.
+4. **Curated AI Tool Workbench with Pre-Flight GiB VRAM Fit**
+   - Curated catalog for **Marimo** (local 0-CU server on `COLAB_MARIMO_PORT`, never forces GPU start), **LLaMA-Factory**, **ComfyUI**, **Open WebUI**, **FileBrowser**, and **TensorBoard**.
+   - GPU-dependent tools fail closed (`503` / WS `1013`) when unbound — zero static loopback fallback.
+5. **Overnight 13-State Batch Queue with Immutable Snapshots**
+   - SQLite-backed job queue (`lora_finetune`, `comfy_batch`, `hf_download`, `custom_python`) with exact 13 persisted states, SHA-256 immutable dataset snapshot binding (`dataset_snapshots`), redacted SSE/incremental log streaming, and **Auto-Stop GPU When Queue Drains**.
+6. **0-CU AI Learning Studio & Visual Dataset Studio**
+   - Interactive heterogeneous LoRA/rsLoRA lab (`Qwen2.5-7B = 7,615,616,512` exact integer params across 6 canonical models), GiB-calibrated FP32/FP16/BF16/FP8/INT8/NF4/Q4_K_M VRAM & 1% outlier simulator, VP log-SNR DDIM & Wan2.1 video lab, and strict line-by-line Alpaca/ShareGPT/JSONL visual dataset editor — all verified by **58 cross-language Golden Math scenarios**.
+
+---
+
+## Real Google Colab & Docker Deployment / 真实 Colab 与容器部署
+
+### Real Google Colab Mode
 ```bash
-# google-colab-cli 0.8.x requires Python 3.12+
+# google-colab-cli 0.8.1 requires Python 3.12+
 pip install -e ".[cli]"
-
-# Verify CLI installation and complete one-time OAuth2 login (0 GPU allocated)
-colab version
-colab usage
-
-# Launch bound to loopback (or configure COLAB_AUTH_MODE=token|forward_auth|plugin for remote access)
+colab version && colab usage   # One-time OAuth2 login (0 GPU allocated)
 colab-easy2use serve
 ```
 
-> **Headless / Linux Server Note:** `pip install -e ".[cli]"` includes `keyrings.alt` for headless file-based OAuth credential storage when no OS desktop keyring daemon is available. Set `COLAB_KEYRING_BACKEND=keyrings.alt.file.PlaintextKeyring` (or another `keyring` backend), `COLAB_CONFIG_DIR=/path/to/colab-cli` (`0700` permissions), and optional `COLAB_PROXY` (or `COLAB_HTTP_PROXY` / `COLAB_HTTPS_PROXY`) if your host requires an outbound proxy to reach Google APIs. Run `colab logout` to clear local OAuth2 credentials.
+> **Headless / Linux Server Note:** `pip install -e ".[cli]"` includes `keyrings.alt` for headless file-based OAuth credential storage. Configure `COLAB_KEYRING_BACKEND=keyrings.alt.file.PlaintextKeyring`, `COLAB_CONFIG_DIR=/path/to/colab-cli` (`0700`), and optional `COLAB_PROXY`.
 
-### 3. Docker Compose / 容器化部署
-
+### Docker Compose (BuildKit Required)
+> **Build Requirement:** The production `Dockerfile` uses BuildKit cache mounts (`--mount=type=cache`). Enable `DOCKER_BUILDKIT=1` (default on Docker 23+ / Compose v2).
 ```bash
-# Quick zero-CU preview in Docker (host port published strictly to 127.0.0.1:8000, token-authenticated)
+# Zero-CU preview in Docker (published strictly to 127.0.0.1:8000)
+export DOCKER_BUILDKIT=1
 export COLAB_AUTH_TOKEN="<your-local-preview-token>"
+export COLAB_SESSION_SECRET="$(openssl rand -hex 32)"
 COLAB_MOCK_MODE=1 COLAB_AUTH_MODE=token docker compose up --build
 
-# Production deployment with bearer token + signed HttpOnly cookie auth (explicit real mode).
-# Exporting COLAB_AUTH_TOKEN (or storing it in an untracked .env file) keeps it set for subsequent `docker compose exec` calls:
+# Production deployment (explicit real mode, HTTPS origin, Secure cookies)
+export DOCKER_BUILDKIT=1
 export COLAB_AUTH_TOKEN="<your-strong-random-token>"
-COLAB_MOCK_MODE=0 COLAB_AUTH_MODE=token COLAB_COOKIE_SECURE=1 docker compose up -d --build
+export COLAB_SESSION_SECRET="$(openssl rand -hex 32)"
+export COLAB_PUBLIC_ORIGIN="https://colab.example.com"
+COLAB_ENV=production COLAB_MOCK_MODE=0 COLAB_AUTH_MODE=token COLAB_COOKIE_SECURE=1 docker compose up -d --build
+```
 
-# One-time headless SSH keypair + OAuth2 provisioning inside the container (0 GPU allocated).
-# Credentials, CLI config, and SSH keys persist across restarts in the 0700 named Docker volumes
-# (`colab_easy2use_cli_state`, `colab_easy2use_keyring`, `colab_easy2use_ssh`):
-docker compose exec colab-easy2use sh -c 'test -f /home/colabuser/.ssh/id_ed25519 || ssh-keygen -t ed25519 -N "" -f /home/colabuser/.ssh/id_ed25519'
-docker compose exec -it colab-easy2use colab version
-docker compose exec -it colab-easy2use colab usage
+### Read-Only 0-CU Marimo Dual Labs (`marimo==0.26.1`)
+```bash
+# Runs read-only ASGI dual labs (/marimo/lora & /marimo/diffusion, include_code=False) on 127.0.0.1:18781
+python notebooks/marimo_asgi.py
+```
+
+### Operational Maintenance (0 CU)
+```bash
+colab-easy2use ops doctor --json
+colab-easy2use ops backup --level L2 --out-dir ~/.colab_easy2use/backups
+colab-easy2use ops verify-backup ~/.colab_easy2use/backups/L2_<epoch>/manifest.json
 ```
 
 ---
 
 ## Pluggable Authentication / 可插拔认证体系
 
-`colab_easy2use` keeps all personal or proprietary login flows strictly outside this open-source repository and supports four authentication modes via `COLAB_AUTH_MODE`:
-
-| `COLAB_AUTH_MODE` | Behavior / 行为说明 | Typical Use Case / 适用场景 |
+| `COLAB_AUTH_MODE` | Behavior | Typical Use Case |
 | :--- | :--- | :--- |
-| `none` *(default)* | Grants local admin principal; CLI defaults bind host to `127.0.0.1` | Single-user localhost workbench |
-| `token` | Constant-time `hmac.compare_digest` bearer-token header (`Authorization`) + `/api/v1/auth/login` issuing a signed `HttpOnly; SameSite=Lax` cookie | Self-hosted VPS or remote single-user access |
-| `forward_auth` | Trusts `COLAB_FORWARD_AUTH_HEADER` (default `X-Forwarded-User`) **only** when peer IP matches `COLAB_TRUSTED_PROXIES` CIDRs | Reverse proxies (Caddy, Nginx, Traefik, Authelia, Authentik, Cloudflare Access) |
-| `plugin` | Dynamically loads `COLAB_AUTH_PLUGIN` (`pkg.mod:register_auth` or `/abs/path/plugin.py:register_auth`) at startup | Private OAuth, SSO, Passkey, or custom login providers kept outside the repo |
-
-See [`docs/AUTH_PLUGIN.md`](docs/AUTH_PLUGIN.md) for the complete `AuthBackend` contract, WebSocket pre-accept rules (`4401`/`4403`), and a copy-paste plugin template.
+| `none` *(default)* | Local admin principal; CLI defaults bind host to `127.0.0.1` | Single-user localhost workbench |
+| `token` | Constant-time `hmac.compare_digest` bearer token + `/api/v1/auth/login` signed `HttpOnly; SameSite=Lax` cookie | Self-hosted VPS / remote single-user |
+| `forward_auth` | Trusts `COLAB_FORWARD_AUTH_HEADER` **only** when peer IP matches `COLAB_TRUSTED_PROXIES` CIDRs | Caddy / Nginx / Traefik / Authelia / Authentik |
+| `plugin` | Loads `COLAB_AUTH_PLUGIN` (`plugin_api_version == "2.0"`) + offline backup participant discovery | External OIDC / SSO / Passkey portals kept outside repo |
 
 ---
 
-## Configuration Reference / 环境变量配置
+## Configuration Reference / 核心环境变量
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
-| `COLAB_HOST` | `127.0.0.1` (`none`) / `0.0.0.0` (auth enabled) | Server bind address |
-| `COLAB_PORT` | `8000` | Server bind port |
-| `COLAB_DATA_DIR` | `~/.colab_easy2use` | Persistent data directory |
-| `COLAB_DB_PATH` | `<COLAB_DATA_DIR>/colab_easy2use.db` (`-mock.db` when mock mode) | SQLite database path (WAL mode, isolated by mode by default) |
-| `COLAB_MOCK_MODE` | `0` | Set `1` to run with `MockColabProvider` (0 real CU) |
+| `COLAB_HOST` / `COLAB_PORT` | `127.0.0.1` (`none`) / `8000` | Server bind address & port |
+| `COLAB_DATA_DIR` / `COLAB_DB_PATH` | `~/.colab_easy2use` / auto-isolated `-mock.db` | Persistent data dir & SQLite WAL path (`serve --mock` refuses prod DB collision) |
+| `COLAB_MOCK_MODE` | `0` | `1` runs deterministic `MockColabProvider` (0 real CU) |
+| `COLAB_DEPLOYMENT_ROLE` | `active` | `active` or `preview` (non-payable dry-run role) |
 | `COLAB_AUTH_MODE` | `none` | `none \| token \| forward_auth \| plugin` |
-| `COLAB_AUTH_TOKEN` | *(unset)* | Required secret when `COLAB_AUTH_MODE=token` |
-| `COLAB_FORWARD_AUTH_HEADER` | `X-Forwarded-User` | Identity header for `forward_auth` |
-| `COLAB_FORWARD_AUTH_ADMIN_USERS` | *(unset)* | Comma-separated admin identities granted `admin` role in `forward_auth` |
-| `COLAB_TRUSTED_PROXIES` | `127.0.0.1/32,::1/128` | Comma-separated trusted proxy CIDRs for `forward_auth` |
-| `COLAB_COOKIE_SECURE` | `1` (`COLAB_ENV=production`) / auto | Enforce `Secure` attribute on auth session cookies |
-| `COLAB_ENV` | *(unset)* | Set `production` to enforce `Secure` auth cookies by default |
-| `COLAB_TOOL_PROXY_ORIGIN` | *(unset)* | Optional dedicated origin (e.g. `https://tools.example.com`) isolating proxied tool WebUIs from gateway `/api/*` browser origin |
-| `COLAB_PROXY_FORWARD_COOKIES` | *(unset)* | Explicit cookie-name allowlist forwarded through reverse proxy in `forward_auth` mode |
-| `COLAB_AUTH_PLUGIN` | *(unset)* | `module.path:register_auth` or `/abs/path/plugin.py:register_auth` |
-| `COLAB_CLI_BIN` | `colab` | Path or name of the `google-colab-cli` executable |
-| `COLAB_CONFIG_DIR` | *(CLI default)* / `/data/colab-cli` (Docker) | Persistent `google-colab-cli` config & session cache directory |
-| `COLAB_KEYRING_BACKEND` | *(OS keyring)* / `keyrings.alt.file.PlaintextKeyring` (Docker) | Headless `PYTHON_KEYRING_BACKEND` class passed to `google-colab-cli` |
-| `COLAB_PROXY` / `COLAB_HTTP_PROXY` / `COLAB_HTTPS_PROXY` | *(unset)* | Outbound HTTP(S) proxy for provider CLI calls |
-| `COLAB_ALLOW_INSECURE_BIND` | `0` | Set `1` only for isolated dev when binding non-loopback with `auth_mode=none` |
-| `COLAB_DAILY_CU_CAP` | `100.0` | Atomic daily CU budget cap (`none` to disable) |
-| `COLAB_SESSION_CU_CAP` | `40.0` | Atomic per-session CU budget cap (`none` to disable) |
-| `COLAB_IDLE_MINUTES` | `45` | Dual-signal watchdog inactivity threshold (minutes) |
-| `COLAB_GPU_BUSY_PCT` | `5` | Watchdog GPU utilization veto threshold (%) |
+| `COLAB_SESSION_SECRET` | *(random in dev)* | Required (`>= 32` bytes) in `production` or non-mock authenticated deployments |
+| `COLAB_PUBLIC_ORIGIN` | *(unset)* | Strict `https://<host>` origin (required in `production`) |
+| `COLAB_EXPOSE_ACCOUNT_BALANCE_TO_USERS` | `0` | Keep `0` to redact global CU balance from non-admin users |
+| `COLAB_MAX_CONCURRENT_SESSIONS` | `1` | Atomic global concurrent GPU session cap |
+| `COLAB_DAILY_CU_CAP` / `COLAB_SESSION_CU_CAP` | `100.0` / `40.0` | Atomic daily & per-session CU caps (`none` to disable) |
+| `COLAB_OWNER_FLOOR_CU` | *(unset / `None`)* | Optional shared-account balance floor protecting owner headroom from non-admin starts (zero numeric leakage to non-admins) |
+| `COLAB_STOP_BUFFER_SECONDS` | `90` | Unified non-guarantee release risk buffer (seconds) |
+| `COLAB_IDLE_MINUTES` / `COLAB_HIGH_TIER_IDLE_MINUTES` | `15` / `10` | Dual-signal watchdog idle thresholds (`T4/L4` vs `A100/G4/H100`) |
 | `COLAB_FALLBACK_CHAIN` | `G4,A100,L4,T4` | Default capacity-503 fallback accelerator order |
-| `COLAB_MARIMO_PORT` .. `COLAB_TB_PORT` | `18781` .. `18786` | Allowlisted loopback ports for proxied tools |
+| `COLAB_TOOL_PROXY_ORIGIN` | *(unset)* | Optional dedicated origin isolating proxied tool WebUIs from `/api/*` |
 
 ---
 
-## Security & Privacy Invariants / 安全与隐私原则
+## Security & Privacy Invariants
 
-- **Zero Secrets or Personal Data:** No personal domains, IP addresses, usernames, OAuth tokens, cookies, or proprietary login code exist anywhere in the repository.
-- **Loopback-Safe Default:** With `COLAB_AUTH_MODE=none`, the CLI defaults to `127.0.0.1` and warns loudly if bound to a non-loopback interface without authentication.
-- **Pre-Accept WebSocket Enforcement:** Both HTTP and WebSocket connections are authenticated before upgrade (`4401` unauthenticated, `4403` forbidden).
-- **SSRF, Origin & Traversal Protection:** Reverse proxy endpoints (`/marimo/*`, `/llama/*`, `/comfy/*`, `/webui/*`, `/files/*`, `/tb/*`) forward exclusively to allowlisted loopback ports with normalized path checks, gateway auth-cookie blocking, path-scoped upstream cookies, relative redirect rewriting, and hop-by-hop header stripping. For multi-user deployments, configure `COLAB_TOOL_PROXY_ORIGIN` AND terminate your external reverse proxy (Caddy/Nginx/Traefik) so the tool hostname routes ONLY `/marimo|/llama|/comfy|/webui|/files|/tb` (returning `404`/`403` on `/api/*` at the proxy edge) while the gateway hostname routes `/api/*` and SPA pages.
-- **Zero External CDN Dependencies:** All UI styles, icons, and SVG telemetry charts are bundled locally — no third-party fonts, trackers, or remote scripts.
+- **Zero Secrets or Personal Data**: No personal domains, IP addresses, usernames, OAuth tokens, cookies, or proprietary login code exist in this repository.
+- **Zero External CDN Dependencies**: All styles, icons, and visualizations are bundled locally; CSP blocks external script/font origins.
+- **Full-Chain Redaction**: All exceptions and logs pass through `observability/redact.py` with structured `{ diag_code, billing_impact, remediation }` envelopes.
 
 ---
 
-## Roadmap / 路线图
+## Contributing & License
 
-- [x] Instant cached GPU Cockpit, CU Juicer Outcome Translator & 60s SVG telemetry sparklines
-- [x] Atomic SQLite budget guard, `Idempotency-Key` deduplication & Capacity 503 auto-fallback
-- [x] Dual-signal Smart Watchdog (`nvidia-smi` + activity veto) & Emergency Stop All
-- [x] Pluggable Auth (`none`, `token`, `forward_auth`, external `plugin`) with pre-accept WS auth
-- [x] High-Star Tool Launchpad with Pre-Flight VRAM Fit & allowlisted HTTP/WS reverse proxy
-- [x] Persistent Batch Queue with Auto-Stop-on-Drain & 0-CU AI Learning / Dataset Studio
-- [ ] Multi-account Colab profile switching & per-project CU cost allocation tags
-- [ ] Webhook / Slack / Discord budget threshold and batch completion notifications
-- [ ] Exportable reproducible training recipe bundles (YAML/JSON)
-
----
-
-## Contributing & License / 参与贡献与开源协议
-
-Contributions are welcome! Please read [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) before opening a pull request.
+Please read [`CONTRIBUTING.md`](CONTRIBUTING.md), [`CHANGELOG.md`](CHANGELOG.md), and [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) before opening a pull request.
 
 Licensed under the [MIT License](LICENSE).

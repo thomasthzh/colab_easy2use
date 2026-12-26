@@ -5,10 +5,14 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import uuid
 from typing import Any
 
+from ..auth.authz import ActiveConnectionRegistry
+from ..auth.base import AuthForbiddenError, QuotaProfile
 from ..config import GPU_BY_ID, Settings
-from ..db.repositories import Repositories, now_ms
+from ..db.repositories import Repositories, normalize_default_session_name, now_ms
+from ..observability.redact import redact_sensitive
 from ..providers.base import (
     AuthError,
     CapacityError,
@@ -21,11 +25,20 @@ from ..providers.base import (
     RuntimeAssignment,
     TerminationError,
 )
+from .allocation_policy import (
+    CapacityCircuitBreaker,
+    KeyedLockRegistry,
+    build_fallback_candidates,
+    compute_equal_jitter_backoff,
+    normalize_fallback_mode,
+)
 from .budget import BudgetExceededError, BudgetService, make_start_fingerprint
 from .events import EventBus
+from .notifications import CoreOutboxDispatcher, NotificationEvent
 from .recipes import RecipeService
 from .telemetry import TelemetryService, record_split_accrual
 from .tunnels import TunnelService
+from .usage_cache import UsageCache
 from .watchdog import WatchdogService
 
 logger = logging.getLogger(__name__)
@@ -65,9 +78,17 @@ class SessionService:
         self.events = events
 
         self._instance_id: str = ""
-        self._session_locks: dict[str, asyncio.Lock] = {}
-        self._name_locks: dict[str, asyncio.Lock] = {}
-        self._key_locks: dict[str, asyncio.Lock] = {}
+        self._session_lock_registry = KeyedLockRegistry()
+        self._name_lock_registry = KeyedLockRegistry()
+        self._key_lock_registry = KeyedLockRegistry()
+        self._owner_policy_locks = KeyedLockRegistry()
+        self._connections: ActiveConnectionRegistry | None = None
+        self._usage_cache: UsageCache | None = None
+        self._outbox_dispatcher: CoreOutboxDispatcher | None = None
+        self._capacity_breaker = CapacityCircuitBreaker()
+        self._capacity_breakers: dict[str, CapacityCircuitBreaker] = {}
+        self._owner_start_tasks: dict[str, set[asyncio.Task[Any]]] = {}
+        self._async_ops_tasks: set[asyncio.Task[Any]] = set()
 
         # Emergency-stop barrier: ref-counted + serialized lock so overlapping stop_all() calls
         # NEVER reopen admission prematurely until ALL stop_all() invocations finish & verify!
@@ -79,38 +100,257 @@ class SessionService:
         self._inflight_start_sessions: set[str] = set()
         self._untracked_external: list[dict[str, Any]] = []
 
-        self.busy: bool = False
-        self.busy_action: str = ""
-        self.busy_owner: str | None = None
+        self._busy_ops: dict[str, tuple[str | None, str]] = {}
+        self._busy_override: bool | None = None
+        self._busy_action_override: str | None = None
+        self._busy_owner_override: str | None = None
         self.last_retry_count: int = 0
+
+    def _begin_busy(self, action: str, owner: str | None = None) -> str:
+        tok = uuid.uuid4().hex
+        self._busy_ops[tok] = (owner, action)
+        return tok
+
+    def _end_busy(self, tok: str) -> None:
+        self._busy_ops.pop(tok, None)
+
+    @property
+    def busy(self) -> bool:
+        if self._busy_override is not None:
+            return self._busy_override
+        return bool(self._busy_ops)
+
+    @busy.setter
+    def busy(self, value: bool) -> None:
+        self._busy_override = bool(value) if value else None
+        if not value:
+            self._busy_ops.clear()
+
+    @property
+    def busy_action(self) -> str:
+        if self._busy_action_override is not None:
+            return self._busy_action_override
+        if not self._busy_ops:
+            return ""
+        return next(reversed(self._busy_ops.values()))[1]
+
+    @busy_action.setter
+    def busy_action(self, value: str) -> None:
+        self._busy_action_override = value if value else None
+
+    @property
+    def busy_owner(self) -> str | None:
+        if self._busy_owner_override is not None:
+            return self._busy_owner_override
+        if not self._busy_ops:
+            return None
+        return next(reversed(self._busy_ops.values()))[0]
+
+    @busy_owner.setter
+    def busy_owner(self, value: str | None) -> None:
+        self._busy_owner_override = value
+
+    def _breaker_for(self, accelerator: str) -> CapacityCircuitBreaker:
+        key = accelerator.strip().upper()
+        br = self._capacity_breakers.get(key)
+        if br is None:
+            br = CapacityCircuitBreaker()
+            self._capacity_breakers[key] = br
+        return br
+
+    async def _count_pending_operations(self, *, conn: Any = None) -> int:
+        sql = (
+            "SELECT COUNT(*) AS c FROM operations "
+            "WHERE provider_scope = ? AND status IN ('PENDING', 'CLEANUP_PENDING')"
+        )
+        params = (self.provider_scope,)
+        if conn is not None:
+            async with conn.execute(sql, params) as cur:
+                row = await cur.fetchone()
+            return int(row["c"]) if row is not None else 0
+        row = await self.repos.db.fetchone(sql, params)
+        return int(row["c"]) if row is not None else 0
+
+    async def get_emergency_lock_state(self) -> dict[str, Any]:
+        """Read persistent Emergency Stop-All lock state & real drain verification from SQLite (Wire Contract #2)."""
+        stored = await self.repos.settings.get_internal("_emergency_stop_lock")
+        data = stored if isinstance(stored, dict) else {}
+        locked = bool(data.get("locked", False))
+        rev = int(data.get("revision") or 0)
+        active_managed = await self.repos.sessions.list_active(
+            provider_scope=self.provider_scope,
+            include_external=False,
+        )
+        pending_ops = await self._count_pending_operations()
+        drain_verified = (
+            len(active_managed) == 0
+            and pending_ops == 0
+            and not self._stop_all_in_progress
+        )
+        return {
+            "emergency_stop_locked": locked,
+            "drain_verified": drain_verified,
+            "lock_revision": rev,
+            "reason": data.get("reason"),
+            "locked_at_ms": data.get("locked_at_ms"),
+            "locked_by": data.get("locked_by"),
+        }
+
+    async def _engage_emergency_stop_lock(
+        self,
+        *,
+        reason: str = "emergency_stop_all",
+        actor: str = "admin",
+    ) -> int:
+        """Persist Emergency Stop-All lock atomically in SQLite settings so restarts/schedulers stay locked."""
+        async with self.repos.db.transaction(immediate=True) as conn:
+            stored = await self.repos.settings.get_internal("_emergency_stop_lock", conn=conn)
+            prev = stored if isinstance(stored, dict) else {}
+            new_rev = int(prev.get("revision") or 0) + 1
+            await self.repos.settings.set_internal(
+                "_emergency_stop_lock",
+                {
+                    "locked": True,
+                    "revision": new_rev,
+                    "reason": str(reason or "emergency_stop_all")[:128],
+                    "locked_by": str(actor or "admin")[:128],
+                    "locked_at_ms": now_ms(),
+                },
+                conn=conn,
+            )
+            return new_rev
+
+    async def clear_emergency_stop_lock(
+        self,
+        *,
+        expected_lock_revision: int,
+        actor: str = "admin",
+        reason: str = "admin_unlock",
+    ) -> dict[str, Any]:
+        """Clear persistent Emergency Stop-All lock ONLY after verified drain & OCC revision match (Wire Contract #2)."""
+        if self._stop_all_in_progress:
+            raise ProviderError(
+                "Emergency Stop All is still in progress; wait for drain verification before unlocking.",
+                code="drain_not_verified",
+                status_code=409,
+                retryable=False,
+            )
+
+        # Verify zero live managed runtimes exist upstream (ignore quarantined external_unmanaged IDs)
+        try:
+            remote_runtimes = await self.provider.list_runtimes()
+        except Exception as exc:
+            raise ProviderError(
+                f"Cannot verify remote runtime drain before clearing emergency stop lock: {exc}",
+                code="drain_verification_unavailable",
+                status_code=503,
+                retryable=True,
+            ) from exc
+
+        ext_rows = await self.repos.sessions.list_active(
+            provider_scope=self.provider_scope,
+            include_external=True,
+        )
+        quarantined_pids = {
+            str(r["provider_id"])
+            for r in ext_rows
+            if r.get("external_unmanaged") and r.get("provider_id")
+        }
+        live_non_quarantined = [
+            rt.provider_id for rt in remote_runtimes if rt.provider_id not in quarantined_pids
+        ]
+        if live_non_quarantined:
+            raise ProviderError(
+                f"Cannot clear emergency stop lock: {len(live_non_quarantined)} live remote runtime(s) still detected upstream.",
+                code="drain_not_verified",
+                status_code=409,
+                retryable=False,
+                details={"live_runtime_count": len(live_non_quarantined)},
+            )
+
+        async with self.repos.db.transaction(immediate=True) as conn:
+            stored = await self.repos.settings.get_internal("_emergency_stop_lock", conn=conn)
+            cur = stored if isinstance(stored, dict) else {}
+            actual_rev = int(cur.get("revision") or 0)
+            if int(expected_lock_revision) != actual_rev:
+                raise ProviderError(
+                    f"Emergency lock revision mismatch (expected {expected_lock_revision}, actual {actual_rev}).",
+                    code="lock_revision_conflict",
+                    status_code=409,
+                    retryable=False,
+                    details={"expected_lock_revision": expected_lock_revision, "actual_lock_revision": actual_rev},
+                )
+            active_managed = await self.repos.sessions.list_active(
+                provider_scope=self.provider_scope,
+                include_external=False,
+                conn=conn,
+            )
+            pending_ops = await self._count_pending_operations(conn=conn)
+            if active_managed or pending_ops > 0 or self._stop_all_in_progress:
+                raise ProviderError(
+                    f"Cannot clear emergency stop lock while {len(active_managed)} managed GPU session(s) and {pending_ops} pending operation(s) remain.",
+                    code="drain_not_verified",
+                    status_code=409,
+                    retryable=False,
+                    details={"active_count": len(active_managed), "pending_operations": pending_ops},
+                )
+            new_rev = actual_rev + 1
+            await self.repos.settings.set_internal(
+                "_emergency_stop_lock",
+                {
+                    "locked": False,
+                    "revision": new_rev,
+                    "reason": str(reason or "admin_unlock")[:128],
+                    "unlocked_by": str(actor or "admin")[:128],
+                    "unlocked_at_ms": now_ms(),
+                },
+                conn=conn,
+            )
+
+        await self.events.publish(
+            level="info",
+            event_type="gpu.emergency_lock_cleared",
+            owner=actor,
+            message=f"Emergency Stop-All lock cleared by {actor} after verified drain",
+            payload={"lock_revision": new_rev, "reason": reason},
+        )
+        return {
+            "ok": True,
+            "emergency_stop_locked": False,
+            "drain_verified": True,
+            "lock_revision": new_rev,
+        }
 
     def bind_instance_id(self, instance_id: str) -> None:
         self._instance_id = instance_id
+
+    def bind_connections(self, connections: ActiveConnectionRegistry) -> None:
+        self._connections = connections
+
+    def bind_usage_cache(self, usage_cache: UsageCache) -> None:
+        self._usage_cache = usage_cache
+
+    def bind_outbox_dispatcher(self, dispatcher: CoreOutboxDispatcher) -> None:
+        self._outbox_dispatcher = dispatcher
 
     @property
     def provider_scope(self) -> str:
         return self.settings.provider_scope
 
+    def session_lock(self, session_id: str) -> contextlib.AbstractAsyncContextManager[None]:
+        return self._session_lock_registry.lock(session_id)
+
     def get_lock(self, session_id: str) -> asyncio.Lock:
-        lock = self._session_locks.get(session_id)
-        if lock is None:
-            lock = asyncio.Lock()
-            self._session_locks[session_id] = lock
-        return lock
+        return self._session_lock_registry.get_or_create_lock(session_id)
 
     def _get_name_lock(self, session_name: str) -> asyncio.Lock:
-        lock = self._name_locks.get(session_name)
-        if lock is None:
-            lock = asyncio.Lock()
-            self._name_locks[session_name] = lock
-        return lock
+        return self._name_lock_registry.get_or_create_lock(session_name)
 
     def _get_key_lock(self, request_key: str) -> asyncio.Lock:
-        lock = self._key_locks.get(request_key)
-        if lock is None:
-            lock = asyncio.Lock()
-            self._key_locks[request_key] = lock
-        return lock
+        return self._key_lock_registry.get_or_create_lock(request_key)
+
+    def _get_owner_policy_lock(self, owner: str) -> asyncio.Lock:
+        return self._owner_policy_locks.get_or_create_lock(owner)
 
     async def _accrue_session_until(
         self,
@@ -234,7 +474,9 @@ class SessionService:
                         sid,
                         {
                             "status": "STOPPED",
+                            "allocation_phase": "VERIFIED_ABSENT",
                             "stopped_at": ts_now,
+                            "release_verified_at_ms": ts_now,
                             "stop_reason": "external_gone",
                         },
                     )
@@ -262,13 +504,23 @@ class SessionService:
                                 {
                                     "provider_id": matched_pid,
                                     "status": "STOPPED",
+                                    "allocation_phase": "VERIFIED_ABSENT",
                                     "stopped_at": eff_ts,
+                                    "stop_decided_at_ms": row.get("stop_decided_at_ms") or eff_ts,
+                                    "stop_requested_at_ms": row.get("stop_requested_at_ms") or eff_ts,
+                                    "release_verified_at_ms": eff_ts,
                                     "last_accounted_at": eff_ts,
                                     "cu_used": final_cu,
                                     "drain_owned": False,
                                     "stop_reason": "startup_cleanup_recovered",
                                     "error": None,
                                 },
+                                conn=conn,
+                            )
+                            await self.repos.operations.reconcile_session_verified_stopped(
+                                sid,
+                                provider_scope=self.provider_scope,
+                                updated_at_ms=eff_ts,
                                 conn=conn,
                             )
                         orphans_cleaned += 1
@@ -317,13 +569,23 @@ class SessionService:
                             sid,
                             {
                                 "status": "STOPPED",
+                                "allocation_phase": "VERIFIED_ABSENT",
                                 "stopped_at": eff_ts,
+                                "stop_decided_at_ms": row.get("stop_decided_at_ms") or eff_ts,
+                                "stop_requested_at_ms": row.get("stop_requested_at_ms") or eff_ts,
+                                "release_verified_at_ms": eff_ts,
                                 "last_accounted_at": eff_ts,
                                 "cu_used": final_cu,
                                 "drain_owned": False,
                                 "stop_reason": "reconciled_gone",
                                 "error": None,
                             },
+                            conn=conn,
+                        )
+                        await self.repos.operations.reconcile_session_verified_stopped(
+                            sid,
+                            provider_scope=self.provider_scope,
+                            updated_at_ms=eff_ts,
                             conn=conn,
                         )
                     marked_gone += 1
@@ -351,7 +613,11 @@ class SessionService:
                                     {
                                         "provider_id": matched_pid,
                                         "status": "STOPPED",
+                                        "allocation_phase": "VERIFIED_ABSENT",
                                         "stopped_at": eff_ts,
+                                        "stop_decided_at_ms": row.get("stop_decided_at_ms") or eff_ts,
+                                        "stop_requested_at_ms": row.get("stop_requested_at_ms") or eff_ts,
+                                        "release_verified_at_ms": eff_ts,
                                         "last_accounted_at": eff_ts,
                                         "cu_used": final_cu,
                                         "drain_owned": False,
@@ -410,7 +676,11 @@ class SessionService:
                             sid,
                             {
                                 "status": "STOPPED",
+                                "allocation_phase": "VERIFIED_ABSENT",
                                 "stopped_at": eff_ts,
+                                "stop_decided_at_ms": row.get("stop_decided_at_ms") or eff_ts,
+                                "stop_requested_at_ms": row.get("stop_requested_at_ms") or eff_ts,
+                                "release_verified_at_ms": eff_ts,
                                 "last_accounted_at": eff_ts,
                                 "cu_used": final_cu,
                                 "drain_owned": False,
@@ -434,7 +704,11 @@ class SessionService:
                         sid,
                         {
                             "status": "STOPPED",
+                            "allocation_phase": "VERIFIED_ABSENT",
                             "stopped_at": eff_ts,
+                            "stop_decided_at_ms": row.get("stop_decided_at_ms") or eff_ts,
+                            "stop_requested_at_ms": row.get("stop_requested_at_ms") or eff_ts,
+                            "release_verified_at_ms": eff_ts,
                             "last_accounted_at": eff_ts,
                             "cu_used": final_cu,
                             "drain_owned": False,
@@ -463,6 +737,7 @@ class SessionService:
                     "accelerator": acc,
                     "high_mem": rt.high_mem,
                     "status": "RUNNING",
+                    "allocation_phase": "IDENTIFIED",
                     "created_at": rt.created_at or ts,
                     "started_at": rt.created_at or ts,
                     "last_activity_at": ts,
@@ -509,6 +784,7 @@ class SessionService:
         min_vram_gb: int | None = None,
         require_bf16: bool = False,
         cu_cap: float | None = None,
+        duration_minutes: int | None = None,
         confirmed: bool = False,
         owner: str = "local",
         request_key: str | None = None,
@@ -516,6 +792,11 @@ class SessionService:
         expected_instance_id: str | None = None,
         shared_worker: bool = False,
         allow_scheduler: bool = False,
+        allow_higher_cost_fallback: bool = False,
+        fallback_mode: str | None = None,
+        max_rate_per_hour: float | None = None,
+        is_admin: bool = True,
+        principal_quota: QuotaProfile | None = None,
     ) -> dict[str, Any]:
         """Start a GPU session with pre-await Emergency Stop barrier, mode binding & atomic budget guard."""
         if not confirmed:
@@ -565,9 +846,6 @@ class SessionService:
         req_min_vram = max(0, int(min_vram_gb or 0))
         start_epoch = self._emergency_stop_epoch
 
-        # Run inside a dedicated inner task tracked by `_inflight_start_tasks` BEFORE the first await!
-        # This lets `stop_all()` cancel & join every in-flight start cleanly WITHOUT cancelling the
-        # outer ASGI request coroutine (avoiding Starlette BaseHTTPMiddleware EndOfStream errors).
         inner_task = asyncio.create_task(
             self._start_pipeline(
                 requested_acc=requested_acc,
@@ -578,19 +856,25 @@ class SessionService:
                 min_vram_gb=req_min_vram,
                 require_bf16=require_bf16,
                 cu_cap=cu_cap,
+                duration_minutes=duration_minutes,
                 owner=owner,
                 request_key=request_key,
                 shared_worker=shared_worker,
                 allow_scheduler=allow_scheduler,
                 start_epoch=start_epoch,
+                allow_higher_cost_fallback=allow_higher_cost_fallback,
+                fallback_mode=fallback_mode,
+                max_rate_per_hour=max_rate_per_hour,
+                is_admin=is_admin,
+                principal_quota=principal_quota,
             ),
             name=f"start-session-{clean_name}",
         )
         self._inflight_start_tasks.add(inner_task)
+        self._owner_start_tasks.setdefault(owner, set()).add(inner_task)
         try:
             return await inner_task
         except asyncio.CancelledError:
-            # Wait for inner task's shielded cleanup to finish even under repeated cancellation!
             if not inner_task.done():
                 inner_task.cancel()
             while not inner_task.done():
@@ -600,7 +884,6 @@ class SessionService:
                     continue
                 except Exception:
                     break
-            # If cancellation came from Emergency Stop All, convert to clean HTTP 409 ProviderError!
             if self._stop_all_in_progress or self._emergency_stop_epoch != start_epoch:
                 raise ProviderError(
                     f"Startup for '{clean_name}' aborted by Emergency Stop.",
@@ -611,6 +894,11 @@ class SessionService:
             raise
         finally:
             self._inflight_start_tasks.discard(inner_task)
+            bucket = self._owner_start_tasks.get(owner)
+            if bucket is not None:
+                bucket.discard(inner_task)
+                if not bucket:
+                    self._owner_start_tasks.pop(owner, None)
 
     async def _start_pipeline(
         self,
@@ -623,53 +911,101 @@ class SessionService:
         min_vram_gb: int,
         require_bf16: bool,
         cu_cap: float | None,
+        duration_minutes: int | None = None,
         owner: str,
         request_key: str | None,
         shared_worker: bool,
         allow_scheduler: bool,
         start_epoch: int,
+        allow_higher_cost_fallback: bool = False,
+        fallback_mode: str | None = None,
+        max_rate_per_hour: float | None = None,
+        is_admin: bool = True,
+        principal_quota: QuotaProfile | None = None,
     ) -> dict[str, Any]:
         # Validate provider config BEFORE touching budget or allocate() (0 allocs on invalid config!)
         await self.provider.validate_config()
         self._assert_emergency_barrier(start_epoch, session_name)
 
-        name_lock = self._get_name_lock(session_name)
-        key_lock = self._get_key_lock(request_key) if request_key else None
-
-        async with name_lock:
-            self._assert_emergency_barrier(start_epoch, session_name)
-            if key_lock is not None:
-                async with key_lock:
-                    return await self._start_serialized(
-                        requested_acc=requested_acc,
-                        session_name=session_name,
-                        high_mem=high_mem,
-                        auto_fallback=auto_fallback,
-                        fallback_chain=fallback_chain,
-                        min_vram_gb=min_vram_gb,
-                        require_bf16=require_bf16,
-                        cu_cap=cu_cap,
-                        owner=owner,
-                        request_key=request_key,
-                        shared_worker=shared_worker,
-                        allow_scheduler=allow_scheduler,
-                        start_epoch=start_epoch,
-                    )
-            return await self._start_serialized(
-                requested_acc=requested_acc,
-                session_name=session_name,
-                high_mem=high_mem,
-                auto_fallback=auto_fallback,
-                fallback_chain=fallback_chain,
-                min_vram_gb=min_vram_gb,
-                require_bf16=require_bf16,
-                cu_cap=cu_cap,
-                owner=owner,
-                request_key=request_key,
-                shared_worker=shared_worker,
-                allow_scheduler=allow_scheduler,
-                start_epoch=start_epoch,
+        # Enforce persistent Emergency Stop-All lock across restarts & callers (Wire Contract #2)
+        lock_state = await self.get_emergency_lock_state()
+        if lock_state.get("emergency_stop_locked"):
+            raise ProviderError(
+                "Emergency Stop All lock is active; administrator must verify drain and unlock before starting new GPUs.",
+                code="emergency_stop_locked",
+                status_code=409,
+                retryable=False,
+                details={
+                    "lock_revision": lock_state.get("lock_revision"),
+                    "drain_verified": lock_state.get("drain_verified"),
+                },
             )
+
+        # Enforce protection-plane paid-start gate at service layer (covers scheduler & direct callers!)
+        deployment_role = getattr(self.settings, "deployment_role", "active")
+        if hasattr(self.watchdog, "get_protection_status"):
+            prot = self.watchdog.get_protection_status(
+                deployment_role=deployment_role,
+                stop_all_in_progress=self._stop_all_in_progress,
+                emergency_stop_locked=bool(lock_state.get("emergency_stop_locked", False)),
+            )
+            if deployment_role == "active" and not prot.get("accept_paid_starts", True):
+                raise ProviderError(
+                    f"Paid GPU starts are temporarily paused while protection plane is degraded ({prot.get('reason')}).",
+                    code="protection_plane_degraded",
+                    status_code=503,
+                    retryable=True,
+                    details={"reason": prot.get("reason")},
+                )
+
+        # Strict ref-counted lock ordering: Owner Policy Lock -> Session Name Lock -> Request Key Lock
+        async with self._owner_policy_locks.lock(owner):
+            async with self._name_lock_registry.lock(f"{owner}:{session_name}"):
+                self._assert_emergency_barrier(start_epoch, session_name)
+                if request_key:
+                    async with self._key_lock_registry.lock(f"{owner}:{request_key}"):
+                        return await self._start_serialized(
+                            requested_acc=requested_acc,
+                            session_name=session_name,
+                            high_mem=high_mem,
+                            auto_fallback=auto_fallback,
+                            fallback_chain=fallback_chain,
+                            min_vram_gb=min_vram_gb,
+                            require_bf16=require_bf16,
+                            cu_cap=cu_cap,
+                            duration_minutes=duration_minutes,
+                            owner=owner,
+                            request_key=request_key,
+                            shared_worker=shared_worker,
+                            allow_scheduler=allow_scheduler,
+                            start_epoch=start_epoch,
+                            allow_higher_cost_fallback=allow_higher_cost_fallback,
+                            fallback_mode=fallback_mode,
+                            max_rate_per_hour=max_rate_per_hour,
+                            is_admin=is_admin,
+                            principal_quota=principal_quota,
+                        )
+                return await self._start_serialized(
+                    requested_acc=requested_acc,
+                    session_name=session_name,
+                    high_mem=high_mem,
+                    auto_fallback=auto_fallback,
+                    fallback_chain=fallback_chain,
+                    min_vram_gb=min_vram_gb,
+                    require_bf16=require_bf16,
+                    cu_cap=cu_cap,
+                    duration_minutes=duration_minutes,
+                    owner=owner,
+                    request_key=request_key,
+                    shared_worker=shared_worker,
+                    allow_scheduler=allow_scheduler,
+                    start_epoch=start_epoch,
+                    allow_higher_cost_fallback=allow_higher_cost_fallback,
+                    fallback_mode=fallback_mode,
+                    max_rate_per_hour=max_rate_per_hour,
+                    is_admin=is_admin,
+                    principal_quota=principal_quota,
+                )
 
     def _assert_emergency_barrier(self, start_epoch: int, session_name: str) -> None:
         if self._stop_all_in_progress or self._emergency_stop_epoch != start_epoch:
@@ -691,11 +1027,17 @@ class SessionService:
         min_vram_gb: int,
         require_bf16: bool,
         cu_cap: float | None,
+        duration_minutes: int | None = None,
         owner: str,
         request_key: str | None,
         shared_worker: bool,
         allow_scheduler: bool,
         start_epoch: int,
+        allow_higher_cost_fallback: bool = False,
+        fallback_mode: str | None = None,
+        max_rate_per_hour: float | None = None,
+        is_admin: bool = True,
+        principal_quota: QuotaProfile | None = None,
     ) -> dict[str, Any]:
         self._assert_emergency_barrier(start_epoch, session_name)
 
@@ -713,6 +1055,9 @@ class SessionService:
                 for x in cur_settings.get("fallback_chain", self.settings.default_fallback_chain)
             ]
         )
+        eff_mode = normalize_fallback_mode(
+            fallback_mode, allow_higher_cost_fallback=allow_higher_cost_fallback
+        )
         fingerprint = make_start_fingerprint(
             owner=owner,
             session_name=session_name,
@@ -725,6 +1070,9 @@ class SessionService:
             fallback_chain=eff_fallback_chain,
             shared_worker=shared_worker,
             allow_scheduler=allow_scheduler,
+            allow_higher_cost_fallback=(eff_mode == "explicit_higher_cap") if (allow_higher_cost_fallback or fallback_mode is not None) else None,
+            max_rate_per_hour=max_rate_per_hour,
+            duration_minutes=duration_minutes,
         )
 
         # Fast idempotency check (scope + owner + complete resolved fingerprint validated)
@@ -743,13 +1091,17 @@ class SessionService:
                     "retry_count": 0,
                 }
 
-        usage = await self.provider.get_usage()
+        usage = (
+            await self._usage_cache.get(force=True)
+            if self._usage_cache is not None
+            else await self.provider.get_usage()
+        )
         # Re-check barrier IMMEDIATELY after slow get_usage() (closes P0-01!)
         self._assert_emergency_barrier(start_epoch, session_name)
         balance = float(usage.balance)
         balance_observed_at = int(usage.updated_at or now_ms())
 
-        # Atomic BEGIN IMMEDIATE idempotency + compatibility + budget check + STARTING reservation
+        # Atomic BEGIN IMMEDIATE idempotency + compatibility + quota + budget check + STARTING reservation
         session, is_existing = await self.budget.reserve_session_atomically(
             name=session_name,
             accelerator=requested_acc,
@@ -758,6 +1110,7 @@ class SessionService:
             balance=balance,
             balance_observed_at=balance_observed_at,
             requested_cu_cap=cu_cap,
+            duration_minutes=duration_minutes,
             min_vram_gb=min_vram_gb,
             require_bf16=require_bf16,
             auto_fallback=eff_auto_fallback,
@@ -765,6 +1118,12 @@ class SessionService:
             shared_worker=shared_worker,
             allow_scheduler=allow_scheduler,
             request_key=request_key,
+            stop_buffer_seconds=self.settings.stop_buffer_seconds,
+            max_concurrent_sessions=self.settings.max_concurrent_sessions,
+            allow_higher_cost_fallback=(eff_mode == "explicit_higher_cap") if (allow_higher_cost_fallback or fallback_mode is not None) else None,
+            max_rate_per_hour=max_rate_per_hour,
+            is_admin=is_admin,
+            principal_quota=principal_quota,
         )
         if is_existing:
             return {
@@ -783,22 +1142,40 @@ class SessionService:
         use_fallback = eff_auto_fallback
         raw_chain = eff_fallback_chain
 
-        # Candidate list: primary first, then VRAM + BF16 compatible fallback candidates
-        candidates: list[str] = [requested_acc]
-        if use_fallback:
-            for item in raw_chain:
-                cand = str(item).strip().upper()
-                spec = GPU_BY_ID.get(cand)
-                if spec is not None and cand not in candidates:
-                    if min_vram_gb > 0 and spec.vram_gb < min_vram_gb:
-                        continue
-                    if require_bf16 and not spec.supports_bf16:
-                        continue
-                    candidates.append(cand)
+        # Strict Mode A (non-increasing r_{i+1} <= r_i <= r_confirmed) vs Mode B (explicit_higher_cap <= max_rate)
+        owner_quota = await self.repos.user_quotas.get_profile(owner)
+        allowed_accs = (
+            owner_quota.normalized_accelerators()
+            if owner_quota is not None and owner_quota.normalized_accelerators()
+            else None
+        )
+        try:
+            candidates = build_fallback_candidates(
+                requested_accelerator=requested_acc,
+                auto_fallback=use_fallback,
+                fallback_chain=raw_chain,
+                allow_higher_cost_fallback=(eff_mode == "explicit_higher_cap"),
+                fallback_mode=eff_mode,
+                max_rate_per_hour=max_rate_per_hour,
+                allowed_accelerators=allowed_accs,
+                min_vram_gb=min_vram_gb,
+                require_bf16=require_bf16,
+            ) or [requested_acc]
+        except ValueError as exc:
+            await self.repos.sessions.update(
+                session_id,
+                {
+                    "status": "ERROR",
+                    "allocation_phase": "VERIFIED_ABSENT",
+                    "stopped_at": now_ms(),
+                    "error": str(exc),
+                    "stop_reason": "invalid_fallback_policy",
+                },
+                expected_status="STARTING",
+            )
+            raise ConfigError(str(exc)) from exc
 
-        self.busy = True
-        self.busy_action = f"Starting {requested_acc} runtime '{session_name}'"
-        self.busy_owner = owner
+        busy_tok = self._begin_busy(f"Starting {requested_acc} runtime '{session_name}'", owner)
         self.last_retry_count = 0
         retry_count = 0
         max_retries = self.settings.max_retries
@@ -819,6 +1196,11 @@ class SessionService:
                     )
 
                 cand_acc = candidates[cand_idx]
+                breaker = self._breaker_for(cand_acc)
+                if not self.provider.is_mock and not breaker.allow_request():
+                    raise CapacityError(
+                        f"{cand_acc} capacity circuit breaker is OPEN after recent 503 bursts."
+                    )
                 # Capture pre-allocation inventory snapshot so timeout reconciliation ONLY considers
                 # newly appeared runtimes (after_ids - before_ids) and NEVER adopts a pre-existing
                 # untracked external runtime by mutable name! (Round 9 P0-NEW-01 / Product P0-06)
@@ -830,12 +1212,19 @@ class SessionService:
                     before_ids = None
                 try:
                     had_started_allocate = True
+                    await self.repos.sessions.update(
+                        session_id,
+                        {"allocation_phase": "DISPATCHED"},
+                        expected_status="STARTING",
+                    )
                     allocated = await self.provider.allocate(
                         name=session_name,
                         accelerator=cand_acc,
                         high_mem=high_mem,
                         request_key=request_key,
                     )
+                    breaker.record_success()
+                    self._capacity_breaker.record_success()
                     # HARD INVARIANT (P0-09 / Round 10 P0 NEW-01): Reject protected, pre-existing,
                     # unknown-hardware, or mismatched-accelerator identities — NEVER adopt an unrelated runtime!
                     protected = await self._protected_provider_ids(exclude_session_id=session_id)
@@ -893,6 +1282,7 @@ class SessionService:
                         session_id,
                         {
                             "status": "ERROR",
+                            "allocation_phase": "VERIFIED_ABSENT",
                             "stopped_at": now_ms(),
                             "error": str(exc),
                             "stop_reason": exc.code,
@@ -961,6 +1351,7 @@ class SessionService:
                         session_id,
                         {
                             "status": "ERROR",
+                            "allocation_phase": "VERIFIED_ABSENT",
                             "stopped_at": now_ms(),
                             "error": str(exc),
                             "stop_reason": "allocate_timeout",
@@ -977,6 +1368,8 @@ class SessionService:
                     raise
 
                 except CapacityError as exc:
+                    self._breaker_for(cand_acc).record_503()
+                    self._capacity_breaker.record_503()
                     if retry_count >= max_retries:
                         self.last_retry_count = retry_count
                         exc.details["retry_count"] = retry_count
@@ -984,6 +1377,7 @@ class SessionService:
                             session_id,
                             {
                                 "status": "ERROR",
+                                "allocation_phase": "VERIFIED_ABSENT",
                                 "stopped_at": now_ms(),
                                 "error": str(exc),
                                 "stop_reason": "capacity_exhausted",
@@ -1000,10 +1394,14 @@ class SessionService:
                         )
                         raise
 
-                    # HARD INVARIANT (P0-04 & P1-15): Refresh authoritative balance BEFORE fallback repricing;
+                    # HARD INVARIANT (P0-04 & P1-15 & BE-P1-03): Refresh authoritative balance via UsageCache BEFORE fallback repricing;
                     # if usage refresh itself fails (no runtime allocated yet!), release STARTING reservation cleanly!
                     try:
-                        live_usage = await self.provider.get_usage()
+                        live_usage = (
+                            await self._usage_cache.get(force=True)
+                            if self._usage_cache is not None
+                            else await self.provider.get_usage()
+                        )
                         balance = float(live_usage.balance)
                         balance_observed_at = int(live_usage.updated_at or now_ms())
                     except Exception as refresh_exc:
@@ -1011,6 +1409,7 @@ class SessionService:
                             session_id,
                             {
                                 "status": "ERROR",
+                                "allocation_phase": "VERIFIED_ABSENT",
                                 "stopped_at": now_ms(),
                                 "error": f"Usage refresh failed during 503 fallback: {refresh_exc}",
                                 "stop_reason": "usage_refresh_failed",
@@ -1040,8 +1439,13 @@ class SessionService:
                                 balance=balance,
                                 balance_observed_at=balance_observed_at,
                                 requested_cu_cap=cu_cap,
+                                duration_minutes=duration_minutes,
                                 min_vram_gb=min_vram_gb,
                                 require_bf16=require_bf16,
+                                stop_buffer_seconds=self.settings.stop_buffer_seconds,
+                                max_concurrent_sessions=self.settings.max_concurrent_sessions,
+                                is_admin=is_admin,
+                                principal_quota=principal_quota,
                             )
                             retry_count += 1
                             self.last_retry_count = retry_count
@@ -1067,6 +1471,7 @@ class SessionService:
                                 session_id,
                                 {
                                     "status": "ERROR",
+                                    "allocation_phase": "VERIFIED_ABSENT",
                                     "stopped_at": now_ms(),
                                     "error": f"{exc.message} (no affordable fallback candidate within budget)",
                                     "stop_reason": "capacity_exhausted",
@@ -1083,14 +1488,20 @@ class SessionService:
                                 balance=balance,
                                 balance_observed_at=balance_observed_at,
                                 requested_cu_cap=cu_cap,
+                                duration_minutes=duration_minutes,
                                 min_vram_gb=min_vram_gb,
                                 require_bf16=require_bf16,
+                                stop_buffer_seconds=self.settings.stop_buffer_seconds,
+                                max_concurrent_sessions=self.settings.max_concurrent_sessions,
+                                is_admin=is_admin,
+                                principal_quota=principal_quota,
                             )
                         except BudgetExceededError:
                             await self.repos.sessions.update(
                                 session_id,
                                 {
                                     "status": "ERROR",
+                                    "allocation_phase": "VERIFIED_ABSENT",
                                     "stopped_at": now_ms(),
                                     "error": f"{exc.message} (balance dropped below required threshold)",
                                     "stop_reason": "budget_exceeded",
@@ -1109,7 +1520,12 @@ class SessionService:
                             message=f"{cand_acc} capacity 503 — retrying ({retry_count}/{max_retries})",
                             payload={"accelerator": cand_acc, "retry_count": retry_count},
                         )
-                    await asyncio.sleep(0.01 if self.provider.is_mock else min(1.5 * retry_count, 5.0))
+                    cap_delay = (
+                        0.01
+                        if self.provider.is_mock
+                        else compute_equal_jitter_backoff(retry_count)
+                    )
+                    await asyncio.sleep(cap_delay)
 
                 except RateLimitError as exc:
                     if retry_count >= max_retries:
@@ -1119,6 +1535,7 @@ class SessionService:
                             session_id,
                             {
                                 "status": "ERROR",
+                                "allocation_phase": "VERIFIED_ABSENT",
                                 "stopped_at": now_ms(),
                                 "error": str(exc),
                                 "stop_reason": "rate_limited",
@@ -1140,7 +1557,9 @@ class SessionService:
                     delay = (
                         0.01
                         if self.provider.is_mock
-                        else min(float(exc.retry_after_s or (1.5 * retry_count)), 5.0)
+                        else compute_equal_jitter_backoff(
+                            retry_count, retry_after_s=exc.retry_after_s
+                        )
                     )
                     await self.events.publish(
                         level="warn",
@@ -1191,6 +1610,7 @@ class SessionService:
                             session_id,
                             {
                                 "status": "ERROR",
+                                "allocation_phase": "VERIFIED_ABSENT",
                                 "stopped_at": now_ms(),
                                 "error": str(exc),
                                 "stop_reason": exc.code,
@@ -1205,6 +1625,7 @@ class SessionService:
                         session_id,
                         {
                             "status": "ERROR",
+                            "allocation_phase": "VERIFIED_ABSENT",
                             "stopped_at": now_ms(),
                             "error": str(exc),
                             "stop_reason": "provider_error",
@@ -1219,8 +1640,7 @@ class SessionService:
             vram_mb = float(spec.vram_gb * 1024) if spec else allocated.vram_total_mb
             ts = now_ms()
 
-            sess_lock = self.get_lock(session_id)
-            async with sess_lock:
+            async with self._session_lock_registry.lock(session_id):
                 if self._stop_all_in_progress or self._emergency_stop_epoch != start_epoch:
                     terminated_ok = await self._terminate_late_allocation(
                         session_id,
@@ -1241,12 +1661,49 @@ class SessionService:
                         details={"cleanup_pending": not terminated_ok, "provider_id": allocated.provider_id},
                     )
 
+                # BE-P1-04 / P1-REM-02: Re-verify non-admin quota & access_epoch right before committing STARTING -> RUNNING!
+                if not is_admin:
+                    fresh_quota = await self.repos.user_quotas.get(owner)
+                    expected_epoch = int(session.get("access_epoch") or 1)
+                    quota_revoked = False
+                    if fresh_quota is None:
+                        quota_revoked = (principal_quota is None) or (
+                            session.get("quota_revision") is not None
+                        )
+                    else:
+                        q_enabled = bool(fresh_quota.get("compute_enabled"))
+                        q_epoch = int(fresh_quota.get("access_epoch") or 1)
+                        q_exp = fresh_quota.get("expires_at_ms")
+                        if (
+                            not q_enabled
+                            or q_epoch != expected_epoch
+                            or (q_exp is not None and ts >= int(q_exp))
+                        ):
+                            quota_revoked = True
+                    if quota_revoked:
+                        terminated_ok = await self._terminate_late_allocation(
+                            session_id,
+                            allocated.provider_id,
+                            session_name,
+                            "compute_revoked_during_start",
+                            owner=owner,
+                        )
+                        msg = (
+                            f"Compute access for '{owner}' was revoked while '{session_name}' was starting; "
+                            "late runtime terminated and verified absent."
+                            if terminated_ok
+                            else f"Compute access for '{owner}' was revoked while '{session_name}' was starting; "
+                            "late runtime cleanup is pending verification (CLEANUP_PENDING)."
+                        )
+                        raise AuthForbiddenError(msg, code="compute_revoked_during_start")
+
                 updated = await self.repos.sessions.update(
                     session_id,
                     {
                         "provider_id": allocated.provider_id,
                         "accelerator": actual_acc,
                         "status": "RUNNING",
+                        "allocation_phase": "IDENTIFIED",
                         "started_at": ts,
                         "last_activity_at": ts,
                         "last_accounted_at": ts,
@@ -1336,14 +1793,19 @@ class SessionService:
             raise
         finally:
             self._inflight_start_sessions.discard(session_id)
-            self.busy = False
-            self.busy_action = ""
-            self.busy_owner = None
+            self._end_busy(busy_tok)
 
     async def _mark_aborted_start_stopped(self, session_id: str, reason: str) -> None:
+        ts = now_ms()
         await self.repos.sessions.update(
             session_id,
-            {"status": "STOPPED", "stopped_at": now_ms(), "stop_reason": reason},
+            {
+                "status": "STOPPED",
+                "allocation_phase": "VERIFIED_ABSENT",
+                "stopped_at": ts,
+                "release_verified_at_ms": ts,
+                "stop_reason": reason,
+            },
             expected_status=("STARTING", "STOPPING"),
         )
 
@@ -1418,7 +1880,11 @@ class SessionService:
                 {
                     "provider_id": provider_id,
                     "status": "STOPPED",
+                    "allocation_phase": "VERIFIED_ABSENT",
                     "stopped_at": eff_ts,
+                    "stop_decided_at_ms": (latest or {}).get("stop_decided_at_ms") or eff_ts,
+                    "stop_requested_at_ms": (latest or {}).get("stop_requested_at_ms") or eff_ts,
+                    "release_verified_at_ms": eff_ts,
                     "last_accounted_at": eff_ts,
                     "cu_used": final_cu,
                     "drain_owned": False,
@@ -1614,16 +2080,34 @@ class SessionService:
                 )
             return
 
-        stopped_fields: dict[str, Any] = {
-            "status": "STOPPED",
-            "stopped_at": now_ms(),
-            "stop_reason": "cancelled_during_startup",
-            "error": None,
-        }
-        if effective_pid:
-            stopped_fields["provider_id"] = effective_pid
         with contextlib.suppress(Exception):
-            await self.repos.sessions.update(session_id, stopped_fields)
+            async with self.repos.db.transaction(immediate=True) as conn:
+                latest_cancel = await self.repos.sessions.get(session_id, conn=conn)
+                eff_ts = now_ms()
+                final_cu = float(
+                    (latest_cancel or {}).get("cu_used_exact")
+                    or (latest_cancel or {}).get("cu_used")
+                    or 0.0
+                )
+                if latest_cancel is not None:
+                    final_cu, _d, eff_ts = await self._accrue_session_until(
+                        latest_cancel, end_ts=eff_ts, source="session_stop", conn=conn
+                    )
+                stopped_fields: dict[str, Any] = {
+                    "status": "STOPPED",
+                    "allocation_phase": "VERIFIED_ABSENT",
+                    "stopped_at": eff_ts,
+                    "stop_decided_at_ms": (latest_cancel or {}).get("stop_decided_at_ms") or eff_ts,
+                    "stop_requested_at_ms": (latest_cancel or {}).get("stop_requested_at_ms") or eff_ts,
+                    "release_verified_at_ms": eff_ts,
+                    "last_accounted_at": eff_ts,
+                    "cu_used": final_cu,
+                    "stop_reason": "cancelled_during_startup",
+                    "error": None,
+                }
+                if effective_pid:
+                    stopped_fields["provider_id"] = effective_pid
+                await self.repos.sessions.update(session_id, stopped_fields, conn=conn)
             await self.events.publish(
                 level="warn",
                 event_type="session.startup_cancelled",
@@ -1632,12 +2116,39 @@ class SessionService:
                 message=f"Cancelled startup for '{session_name}' and confirmed remote cleanup",
             )
 
+    def _check_expected_generation(
+        self,
+        session: dict[str, Any],
+        expected_generation: int | None,
+    ) -> None:
+        if expected_generation is None:
+            return
+        raw_gen = (
+            session.get("generation")
+            if session.get("generation") is not None
+            else (session.get("probe_generation") or 0)
+        )
+        current_gen = int(raw_gen)
+        if int(expected_generation) != current_gen:
+            raise ProviderError(
+                f"Session generation mismatch (expected {expected_generation}, actual {current_gen}).",
+                code="revision_conflict",
+                status_code=409,
+                retryable=False,
+                details={
+                    "session_id": session.get("id"),
+                    "expected_generation": int(expected_generation),
+                    "actual_generation": current_gen,
+                },
+            )
+
     async def stop_session(
         self,
         *,
         session_id: str | None = None,
         session_name: str | None = None,
         expected_owner: str | None = None,
+        expected_generation: int | None = None,
         reason: str = "user_requested",
         now: int | None = None,
     ) -> dict[str, Any]:
@@ -1660,8 +2171,7 @@ class SessionService:
         if sess is None:
             raise NotFoundError("No matching session found to stop.")
 
-        lock = self.get_lock(sess["id"])
-        async with lock:
+        async with self._session_lock_registry.lock(sess["id"]):
             fresh = await self.repos.sessions.get(sess["id"])
             if fresh is None:
                 raise NotFoundError("Session no longer exists.")
@@ -1671,6 +2181,7 @@ class SessionService:
                     code="forbidden",
                     status_code=403,
                 )
+            self._check_expected_generation(fresh, expected_generation)
             return await self._stop_locked(fresh, reason=reason, now=now)
 
     async def _stop_locked(
@@ -1694,9 +2205,7 @@ class SessionService:
 
         prev_status = session["status"]
         provider_id = session.get("provider_id")
-        self.busy = True
-        self.busy_action = f"Stopping runtime '{session['name']}'"
-        self.busy_owner = session_owner
+        stop_busy_tok = self._begin_busy(f"Stopping runtime '{session['name']}'", session_owner)
         try:
             await self.tunnels.stop(
                 session_name=session["name"], session_id=session_id, owner=session_owner
@@ -1708,7 +2217,7 @@ class SessionService:
             # 1) NEVER flip status to STOPPED based on a temporarily empty inventory.
             # 2) NEVER flip CLEANUP_PENDING -> STOPPING before identity exists.
             # 3) NEVER guess & terminate an unverified runtime by mutable `name`!
-            # Always accrue elapsed CU from created_at and retain CLEANUP_PENDING!
+            # Always accrue elapsed CU from created_at, cancel session jobs, and retain CLEANUP_PENDING!
             if not provider_id:
                 ts = now if now is not None else now_ms()
                 async with self.repos.db.transaction(immediate=True) as conn:
@@ -1728,6 +2237,24 @@ class SessionService:
                         },
                         conn=conn,
                     )
+                    await self.repos.batch_jobs.mark_session_jobs_cancelling(
+                        session_id, reason=reason, provider_scope=self.provider_scope, conn=conn
+                    )
+                if self._outbox_dispatcher is not None:
+                    with contextlib.suppress(Exception):
+                        await self._outbox_dispatcher.enqueue_notification(
+                            NotificationEvent(
+                                event_type="cleanup_pending_alert",
+                                principal_id=session_owner,
+                                dedupe_key=f"cleanup_pending:{session_id}",
+                                occurred_at_ms=ts,
+                                payload={
+                                    "session_id": session_id,
+                                    "session_name": session.get("name"),
+                                    "reason": reason,
+                                },
+                            )
+                        )
                 return {
                     "ok": False,
                     "already_stopped": False,
@@ -1738,12 +2265,28 @@ class SessionService:
                 }
 
             if not already_claimed_stopping and provider_id:
+                stop_decided_ts = now if now is not None else now_ms()
+                async with self.repos.db.transaction(immediate=True) as conn:
+                    await self.repos.sessions.update(
+                        session_id,
+                        {
+                            "status": "STOPPING",
+                            "stop_reason": reason,
+                            "stop_decided_at_ms": session.get("stop_decided_at_ms") or stop_decided_ts,
+                        },
+                        conn=conn,
+                    )
+                    # C4: Mark any RUNNING job on this stopping session CANCELLING in the same txn!
+                    await self.repos.batch_jobs.mark_session_jobs_cancelling(
+                        session_id, reason=reason, provider_scope=self.provider_scope, conn=conn
+                    )
+
+            stop_req_ts = now if now is not None else now_ms()
+            if provider_id:
                 await self.repos.sessions.update(
                     session_id,
-                    {"status": "STOPPING", "stop_reason": reason},
+                    {"stop_requested_at_ms": stop_req_ts},
                 )
-
-            if provider_id:
                 try:
                     try:
                         await self.provider.terminate(provider_id, name=session["name"])
@@ -1776,44 +2319,47 @@ class SessionService:
                         entity_id=session_id,
                         owner=session_owner,
                         message=f"Termination failed for '{session['name']}'; marked CLEANUP_PENDING: {exc}",
-                        payload={"session_id": session_id, "error": str(exc)},
+                        payload={"session_id": session_id, "error": redact_sensitive(str(exc))[:240]},
                     )
+                    if self._outbox_dispatcher is not None:
+                        with contextlib.suppress(Exception):
+                            await self._outbox_dispatcher.enqueue_notification(
+                                NotificationEvent(
+                                    event_type="cleanup_pending_alert",
+                                    principal_id=session_owner,
+                                    dedupe_key=f"cleanup_pending:{session_id}",
+                                    occurred_at_ms=now if now is not None else now_ms(),
+                                    payload={
+                                        "session_id": session_id,
+                                        "session_name": session.get("name"),
+                                        "reason": reason,
+                                        "error": redact_sensitive(str(exc))[:240],
+                                    },
+                                )
+                            )
                     return {
                         "ok": False,
                         "already_stopped": False,
                         "cleanup_pending": True,
+                        "billing_may_continue": True,
+                        "all_confirmed_stopped": False,
                         "error": str(exc),
                         "session": pending,
                     }
 
-            ts = now if now is not None else now_ms()
-            async with self.repos.db.transaction(immediate=True) as conn:
-                latest = await self.repos.sessions.get(session_id, conn=conn) or session
-                final_cu, _delta, effective_ts = await self._accrue_session_until(
-                    latest, end_ts=ts, source="session_stop", conn=conn
-                )
-                stopped = await self.repos.sessions.update(
-                    session_id,
-                    {
-                        "status": "STOPPED",
-                        "stopped_at": effective_ts,
-                        "last_accounted_at": effective_ts,
-                        "cu_used": final_cu,
-                        "gpu_util": None,
-                        "vram_used_mb": None,
-                        "temp_c": None,
-                        "power_w": None,
-                        "last_probe_at": None,
-                        "idle_since": None,
-                        "drain_owned": False,
-                        "stop_reason": reason,
-                        "error": None,
-                    },
-                    conn=conn,
-                )
+            release_verified_ts = now if now is not None else now_ms()
+            stopped, final_cu = await self.finalize_verified_stop(
+                session_id,
+                reason=reason,
+                release_verified_at_ms=release_verified_ts,
+                stop_decided_at_ms=session.get("stop_decided_at_ms") or stop_req_ts,
+                stop_requested_at_ms=stop_req_ts,
+            )
 
             self.telemetry.clear_session(session_id)
             self.watchdog.clear_session(session_id)
+            if self._usage_cache is not None:
+                self._usage_cache.invalidate()
 
             await self.events.publish(
                 level="success",
@@ -1827,15 +2373,364 @@ class SessionService:
                 "ok": True,
                 "already_stopped": False,
                 "cleanup_pending": False,
+                "billing_may_continue": False,
+                "all_confirmed_stopped": True,
                 "session": stopped,
             }
         finally:
-            self.busy = False
-            self.busy_action = ""
-            self.busy_owner = None
+            self._end_busy(stop_busy_tok)
+
+    async def finalize_verified_stop(
+        self,
+        session_id: str,
+        *,
+        reason: str,
+        release_verified_at_ms: int,
+        stop_decided_at_ms: int | None = None,
+        stop_requested_at_ms: int | None = None,
+    ) -> tuple[dict[str, Any] | None, float]:
+        """C1 unified verified-stop finalizer inside BEGIN IMMEDIATE with split stop clocks, honest accrual & op reconciliation."""
+        async with self.repos.db.transaction(immediate=True) as conn:
+            latest = await self.repos.sessions.get(session_id, conn=conn)
+            if latest is None:
+                return None, 0.0
+            if latest["status"] == "STOPPED":
+                await self.repos.operations.reconcile_session_verified_stopped(
+                    session_id,
+                    provider_scope=self.provider_scope,
+                    updated_at_ms=release_verified_at_ms,
+                    conn=conn,
+                )
+                return latest, float(latest.get("cu_used_exact") or latest.get("cu_used") or 0.0)
+            final_cu, _delta, effective_ts = await self._accrue_session_until(
+                latest, end_ts=release_verified_at_ms, source="session_stop", conn=conn
+            )
+            stopped = await self.repos.sessions.update(
+                session_id,
+                {
+                    "status": "STOPPED",
+                    "allocation_phase": "VERIFIED_ABSENT",
+                    "stopped_at": effective_ts,
+                    "stop_decided_at_ms": latest.get("stop_decided_at_ms") or stop_decided_at_ms or effective_ts,
+                    "stop_requested_at_ms": latest.get("stop_requested_at_ms") or stop_requested_at_ms or effective_ts,
+                    "release_verified_at_ms": effective_ts,
+                    "last_accounted_at": effective_ts,
+                    "cu_used": final_cu,
+                    "gpu_util": None,
+                    "vram_used_mb": None,
+                    "temp_c": None,
+                    "power_w": None,
+                    "last_probe_at": None,
+                    "idle_since": None,
+                    "drain_owned": False,
+                    "stop_reason": reason,
+                    "error": None,
+                },
+                conn=conn,
+            )
+            await self.repos.operations.reconcile_session_verified_stopped(
+                session_id,
+                provider_scope=self.provider_scope,
+                updated_at_ms=effective_ts,
+                conn=conn,
+            )
+            return stopped, final_cu
+
+    async def request_stop_async(
+        self,
+        *,
+        session_id: str | None = None,
+        session_name: str | None = None,
+        expected_owner: str | None = None,
+        expected_generation: int | None = None,
+        reason: str = "user_requested",
+    ) -> dict[str, Any]:
+        """Canonical async 202 stop: persist STOPPING + operation(PENDING) <= 250ms, verify release in background."""
+        sess: dict[str, Any] | None = None
+        if session_id:
+            sess = await self.repos.sessions.get(session_id)
+        elif session_name:
+            sess = await self.repos.sessions.get_active_by_name(
+                session_name, owner=expected_owner, provider_scope=self.provider_scope, include_external=True
+            )
+        else:
+            active = await self.repos.sessions.list_active(
+                provider_scope=self.provider_scope,
+                owner=expected_owner,
+                include_external=(expected_owner is None),
+            )
+            sess = active[0] if active else None
+
+        if sess is None:
+            raise NotFoundError("No matching session found to stop.")
+        if expected_owner is not None and sess.get("owner") != expected_owner:
+            raise ProviderError(
+                "You do not have permission to stop this GPU session.",
+                code="forbidden",
+                status_code=403,
+            )
+
+        sid = sess["id"]
+        owner = str(sess.get("owner") or "local")
+        decided_ts = now_ms()
+        async with self._session_lock_registry.lock(sid):
+            async with self.repos.db.transaction(immediate=True) as conn:
+                fresh = await self.repos.sessions.get(sid, conn=conn)
+                if fresh is None:
+                    raise NotFoundError("Session no longer exists.")
+                if expected_owner is not None and fresh.get("owner") != expected_owner:
+                    raise ProviderError(
+                        "You do not have permission to stop this GPU session.",
+                        code="forbidden",
+                        status_code=403,
+                    )
+                self._check_expected_generation(fresh, expected_generation)
+                if fresh["status"] == "STOPPED":
+                    return await self.repos.operations.create(
+                        owner=owner,
+                        op_type="stop",
+                        status="VERIFIED_STOPPED",
+                        target_session_id=sid,
+                        all_confirmed_stopped=True,
+                        billing_may_continue=False,
+                        result={"already_stopped": True, "session_id": sid},
+                        conn=conn,
+                    )
+                if fresh.get("provider_id") and fresh["status"] in ("STARTING", "RUNNING"):
+                    await self.repos.sessions.update(
+                        sid,
+                        {
+                            "status": "STOPPING",
+                            "stop_reason": reason,
+                            "stop_decided_at_ms": fresh.get("stop_decided_at_ms") or decided_ts,
+                        },
+                        expected_status=("STARTING", "RUNNING"),
+                        conn=conn,
+                    )
+                await self.repos.batch_jobs.mark_session_jobs_cancelling(
+                    sid, reason=reason, provider_scope=self.provider_scope, conn=conn
+                )
+                op = await self.repos.operations.create(
+                    owner=owner,
+                    op_type="stop",
+                    status="PENDING",
+                    target_session_id=sid,
+                    all_confirmed_stopped=False,
+                    billing_may_continue=True,
+                    result={"session_id": sid, "reason": reason},
+                    conn=conn,
+                )
+
+        op_id = op["operation_id"]
+
+        async def _bg_stop() -> None:
+            try:
+                res = await self.stop_session(
+                    session_id=sid,
+                    expected_owner=expected_owner,
+                    reason=reason,
+                )
+                if res.get("cleanup_pending"):
+                    raw_err = res.get("error")
+                    safe_err = redact_sensitive(str(raw_err))[:240] if raw_err else None
+                    await self.repos.operations.update(
+                        op_id,
+                        {
+                            "status": "CLEANUP_PENDING",
+                            "all_confirmed_stopped": False,
+                            "billing_may_continue": True,
+                            "error_code": "termination_failed",
+                            "result": {"session_id": sid, "error": safe_err},
+                        },
+                    )
+                else:
+                    await self.repos.operations.update(
+                        op_id,
+                        {
+                            "status": "VERIFIED_STOPPED",
+                            "all_confirmed_stopped": True,
+                            "billing_may_continue": False,
+                            "result": {"session_id": sid, "already_stopped": bool(res.get("already_stopped"))},
+                        },
+                    )
+            except Exception as exc:
+                safe_err = redact_sensitive(str(exc))[:240]
+                await self.repos.operations.update(
+                    op_id,
+                    {
+                        "status": "FAILED",
+                        "all_confirmed_stopped": False,
+                        "billing_may_continue": True,
+                        "error_code": type(exc).__name__,
+                        "result": {"session_id": sid, "error": safe_err},
+                    },
+                )
+
+        task = asyncio.create_task(_bg_stop(), name=f"async-stop-{op_id}")
+        self._async_ops_tasks.add(task)
+        task.add_done_callback(self._async_ops_tasks.discard)
+        return op
+
+    async def terminate_sessions_for_owner(
+        self,
+        owner: str,
+        *,
+        reason: str = "compute_revoked",
+        actor: str = "admin",
+        cancel_queued_jobs: bool = True,
+        close_connections: bool = True,
+        operation_id: str | None = None,
+        pre_blocked_job_ids: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Targeted owner compute revocation: optional <=1s WS/SSE close, cancel owner starts, close tunnels, stop owner GPUs ONLY."""
+        # 1. Close ONLY this owner's live WS/SSE connections (<= 1s) when close_connections=True
+        closed_conns = 0
+        if close_connections and self._connections is not None:
+            closed_conns = await self._connections.close_for_owner(
+                owner, code=4403, reason=reason
+            )
+
+        # 2. Cancel in-flight start tasks owned ONLY by `owner`
+        owner_tasks = list(self._owner_start_tasks.get(owner, ()))
+        for t in owner_tasks:
+            if not t.done():
+                t.cancel()
+        if owner_tasks:
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(
+                    asyncio.gather(*owner_tasks, return_exceptions=True),
+                    timeout=2.0,
+                )
+
+        # 3. Close ONLY this owner's SSH tunnels
+        with contextlib.suppress(Exception):
+            await self.tunnels.close_for_owner(owner, reason=reason)
+
+        # 4. Block queued/waiting jobs belonging to `owner` (collecting exact IDs)
+        newly_blocked_ids: list[str] = []
+        if cancel_queued_jobs:
+            newly_blocked_ids = await self.repos.batch_jobs.block_owner_queued_jobs_with_ids(
+                owner, reason=reason, provider_scope=self.provider_scope
+            )
+        blocked_job_ids = list(dict.fromkeys([*(pre_blocked_job_ids or ()), *newly_blocked_ids]))
+        blocked_jobs = len(blocked_job_ids)
+
+        # 5. Stop ONLY active managed sessions owned by `owner` (reuse caller's operation_id if provided!)
+        if operation_id is not None:
+            op = await self.repos.operations.get(operation_id, provider_scope=self.provider_scope)
+            if op is None:
+                op = await self.repos.operations.create(
+                    owner=owner,
+                    op_type="revoke_owner",
+                    status="PENDING",
+                    access_revoked=True,
+                    all_confirmed_stopped=False,
+                    billing_may_continue=True,
+                    result={
+                        "actor": actor,
+                        "reason": reason,
+                        "closed_connections": closed_conns,
+                        "blocked_job_ids": blocked_job_ids,
+                    },
+                )
+        else:
+            op = await self.repos.operations.create(
+                owner=owner,
+                op_type="revoke_owner",
+                status="PENDING",
+                access_revoked=True,
+                all_confirmed_stopped=False,
+                billing_may_continue=True,
+                result={
+                    "actor": actor,
+                    "reason": reason,
+                    "closed_connections": closed_conns,
+                    "blocked_job_ids": blocked_job_ids,
+                },
+            )
+        op_id = op["operation_id"]
+
+        active = await self.repos.sessions.list_active(
+            provider_scope=self.provider_scope,
+            owner=owner,
+            include_external=False,
+        )
+        if active:
+            await self.repos.operations.upsert_targets(
+                op_id, [str(s["id"]) for s in active], status="PENDING"
+            )
+        stopped_ids: list[str] = []
+        pending_ids: list[str] = []
+        for sess in active:
+            sid = sess["id"]
+            try:
+                res = await self.stop_session(session_id=sid, reason=reason)
+                if res.get("cleanup_pending"):
+                    pending_ids.append(sid)
+                    await self.repos.operations.upsert_targets(
+                        op_id, [sid], status="CLEANUP_PENDING"
+                    )
+                else:
+                    stopped_ids.append(sid)
+                    await self.repos.operations.upsert_targets(
+                        op_id, [sid], status="VERIFIED_STOPPED"
+                    )
+            except NotFoundError:
+                await self.repos.operations.upsert_targets(
+                    op_id, [sid], status="VERIFIED_STOPPED"
+                )
+                continue
+            except Exception as exc:
+                logger.warning("Failed stopping owner %s session %s: %s", owner, sid, exc)
+                pending_ids.append(sid)
+                await self.repos.operations.upsert_targets(
+                    op_id, [sid], status="CLEANUP_PENDING"
+                )
+
+        all_confirmed = len(pending_ids) == 0
+        final_status = "VERIFIED_STOPPED" if all_confirmed else "CLEANUP_PENDING"
+        updated_op = await self.repos.operations.update(
+            op_id,
+            {
+                "status": final_status,
+                "access_revoked": True,
+                "all_confirmed_stopped": all_confirmed,
+                "billing_may_continue": not all_confirmed,
+                "error_code": None if all_confirmed else "termination_failed",
+                "result": {
+                    "actor": actor,
+                    "reason": reason,
+                    "closed_connections": closed_conns,
+                    "blocked_jobs": blocked_jobs,
+                    "blocked_job_ids": blocked_job_ids,
+                    "stopped_sessions": stopped_ids,
+                    "pending_sessions": pending_ids,
+                },
+            },
+        )
+        return {
+            "ok": all_confirmed,
+            "owner": owner,
+            "operation_id": op_id,
+            "status": final_status,
+            "access_revoked": True,
+            "all_confirmed_stopped": all_confirmed,
+            "billing_may_continue": not all_confirmed,
+            "cleanup_pending": not all_confirmed,
+            "closed_connections": closed_conns,
+            "blocked_jobs": blocked_jobs,
+            "blocked_job_ids": blocked_job_ids,
+            "stopped_sessions": stopped_ids,
+            "pending_sessions": pending_ids,
+            "operation": updated_op or op,
+        }
 
     async def stop_all(
-        self, *, confirmed: bool = False, reason: str = "emergency_stop_all"
+        self,
+        *,
+        confirmed: bool = False,
+        reason: str = "emergency_stop_all",
+        operation_id: str | None = None,
     ) -> dict[str, Any]:
         """Emergency Stop All: ref-counted exclusive barrier, joins ALL in-flight starts & verifies absence."""
         if not confirmed:
@@ -1845,6 +2740,8 @@ class SessionService:
         self._stop_all_active_count += 1
         self._stop_all_in_progress = True
         self._emergency_stop_epoch += 1
+        with contextlib.suppress(Exception):
+            await self._engage_emergency_stop_lock(reason=reason)
 
         try:
             async with self._stop_all_lock:
@@ -1864,22 +2761,59 @@ class SessionService:
                 active_rows = await self.repos.sessions.list_active(
                     provider_scope=self.provider_scope, include_external=True
                 )
+                if operation_id and active_rows:
+                    await self.repos.operations.upsert_targets(
+                        operation_id,
+                        [str(r["id"]) for r in active_rows],
+                        status="PENDING",
+                    )
                 unique_stopped_ids: set[str] = set()
                 pending_pids: set[str] = set()
                 pending_unidentified_ids: set[str] = set()
                 reconcile_error: str | None = None
 
                 for row in active_rows:
-                    res = await self.stop_session(session_id=row["id"], reason=reason)
+                    row_id = str(row["id"])
+                    try:
+                        res = await self.stop_session(session_id=row_id, reason=reason)
+                    except NotFoundError:
+                        if operation_id:
+                            await self.repos.operations.upsert_targets(
+                                operation_id, [row_id], status="VERIFIED_STOPPED"
+                            )
+                        continue
+                    except Exception as exc:
+                        logger.warning("Emergency Stop All failed for session %s: %s", row_id, exc)
+                        row_pid = row.get("provider_id")
+                        if row_pid:
+                            pending_pids.add(str(row_pid))
+                        else:
+                            pending_unidentified_ids.add(row_id)
+                        if reconcile_error is None:
+                            reconcile_error = redact_sensitive(str(exc))[:240]
+                        if operation_id:
+                            await self.repos.operations.upsert_targets(
+                                operation_id, [row_id], status="CLEANUP_PENDING"
+                            )
+                        continue
                     post_row = res.get("session") or row
                     post_pid = post_row.get("provider_id") or row.get("provider_id")
                     if res.get("cleanup_pending"):
                         if post_pid:
                             pending_pids.add(str(post_pid))
                         else:
-                            pending_unidentified_ids.add(str(row["id"]))
-                    elif not res.get("already_stopped"):
-                        unique_stopped_ids.add(str(post_pid or row["id"]))
+                            pending_unidentified_ids.add(row_id)
+                        if operation_id:
+                            await self.repos.operations.upsert_targets(
+                                operation_id, [row_id], status="CLEANUP_PENDING"
+                            )
+                    else:
+                        if operation_id:
+                            await self.repos.operations.upsert_targets(
+                                operation_id, [row_id], status="VERIFIED_STOPPED"
+                            )
+                        if not res.get("already_stopped"):
+                            unique_stopped_ids.add(str(post_pid or row_id))
 
                 # 4. Sweep live provider inventory WITHOUT double-counting survivors (Backend P2-09 / Product P0-05!)
                 inventory_list_ok = True
@@ -1933,7 +2867,7 @@ class SessionService:
                                 "STOPPING",
                                 "CLEANUP_PENDING",
                             }:
-                                async with self.get_lock(db_row["id"]):
+                                async with self._session_lock_registry.lock(db_row["id"]):
                                     async with self.repos.db.transaction(immediate=True) as conn:
                                         latest_r = (
                                             await self.repos.sessions.get(db_row["id"], conn=conn)
@@ -1950,7 +2884,11 @@ class SessionService:
                                                 db_row["id"],
                                                 {
                                                     "status": "STOPPED",
+                                                    "allocation_phase": "VERIFIED_ABSENT",
                                                     "stopped_at": eff_ts,
+                                                    "stop_decided_at_ms": latest_r.get("stop_decided_at_ms") or eff_ts,
+                                                    "stop_requested_at_ms": latest_r.get("stop_requested_at_ms") or eff_ts,
+                                                    "release_verified_at_ms": eff_ts,
                                                     "last_accounted_at": eff_ts,
                                                     "cu_used": final_cu,
                                                     "gpu_util": None,
@@ -1965,9 +2903,21 @@ class SessionService:
                                                 },
                                                 conn=conn,
                                             )
+                                        await self.repos.operations.reconcile_session_verified_stopped(
+                                            db_row["id"],
+                                            provider_scope=self.provider_scope,
+                                            updated_at_ms=now_ms(),
+                                            conn=conn,
+                                        )
                                 self.telemetry.clear_session(db_row["id"])
                                 self.watchdog.clear_session(db_row["id"])
                                 pending_unidentified_ids.discard(db_row["id"])
+                            elif db_row is not None and db_row["status"] == "STOPPED":
+                                await self.repos.operations.reconcile_session_verified_stopped(
+                                    db_row["id"],
+                                    provider_scope=self.provider_scope,
+                                    updated_at_ms=now_ms(),
+                                )
 
                         if remaining_runtimes:
                             for r in remaining_runtimes:
@@ -2009,7 +2959,7 @@ class SessionService:
                         unresolved_pid, provider_scope=self.provider_scope
                     )
                     if db_row is not None and db_row["status"] == "STOPPED":
-                        async with self.get_lock(db_row["id"]):
+                        async with self._session_lock_registry.lock(db_row["id"]):
                             await self.repos.sessions.update(
                                 db_row["id"],
                                 {
@@ -2041,24 +2991,37 @@ class SessionService:
                     if fresh_r is not None and fresh_r["status"] in {"STOPPING", "CLEANUP_PENDING"}:
                         final_pending_keys.add(str(fresh_r.get("provider_id") or row_id))
 
-                cleanup_pending_count = len(final_pending_keys)
+                cleanup_pending_count: int | None = (
+                    None
+                    if (reconcile_error is not None and len(final_pending_keys) == 0)
+                    else len(final_pending_keys)
+                )
 
                 await self.tunnels.stop()
                 self.recipes.reset_gpu_recipes()
 
                 all_clean = cleanup_pending_count == 0 and reconcile_error is None
+                if all_clean and hasattr(self.repos.operations, "reconcile_stop_all_verified_empty"):
+                    await self.repos.operations.reconcile_stop_all_verified_empty(
+                        provider_scope=self.provider_scope,
+                    )
+                safe_reconcile_error = (
+                    redact_sensitive(str(reconcile_error))[:240]
+                    if reconcile_error is not None
+                    else None
+                )
                 await self.events.publish(
                     level="warn" if all_clean else "error",
                     event_type="session.stop_all",
                     message=(
                         f"Emergency Stop All completed: {stopped_count} stopped, "
-                        f"{cleanup_pending_count} pending cleanup"
-                        + (f" (reconcile error: {reconcile_error})" if reconcile_error else "")
+                        f"{'unknown' if cleanup_pending_count is None else cleanup_pending_count} pending cleanup"
+                        + (f" (reconcile error: {safe_reconcile_error})" if safe_reconcile_error else "")
                     ),
                     payload={
                         "stopped_count": stopped_count,
                         "cleanup_pending_count": cleanup_pending_count,
-                        "reconcile_error": reconcile_error,
+                        "reconcile_error": safe_reconcile_error,
                     },
                 )
                 return {
@@ -2066,7 +3029,7 @@ class SessionService:
                     "stopped_count": stopped_count,
                     "cleanup_pending_count": cleanup_pending_count,
                     "reconcile_failed": reconcile_error is not None,
-                    "error": reconcile_error,
+                    "error": safe_reconcile_error,
                 }
         finally:
             self._stop_all_active_count -= 1
@@ -2104,7 +3067,7 @@ class SessionService:
             raise NotFoundError("No active RUNNING managed session found for tunnel restart.")
 
         # Acquire per-session lifecycle lock & revalidate ownership + RUNNING state (Backend P1-12!)
-        async with self.get_lock(session["id"]):
+        async with self._session_lock_registry.lock(session["id"]):
             fresh = await self.repos.sessions.get(session["id"])
             if (
                 fresh is None
@@ -2163,7 +3126,7 @@ class SessionService:
             raise NotFoundError("No active RUNNING managed GPU runtime found for exec preset.")
 
         # Acquire per-session lifecycle lock & revalidate ownership + RUNNING state (Backend P1-12!)
-        async with self.get_lock(session["id"]):
+        async with self._session_lock_registry.lock(session["id"]):
             fresh = await self.repos.sessions.get(session["id"])
             if (
                 fresh is None

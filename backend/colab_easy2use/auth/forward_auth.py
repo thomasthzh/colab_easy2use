@@ -2,11 +2,11 @@ from __future__ import annotations
 
 import ipaddress
 import os
-from typing import Iterable, Mapping
+from typing import Any, Iterable, Mapping
 
-from fastapi import Request, WebSocket
+from fastapi import FastAPI, Request, Response, WebSocket
 
-from .base import Principal
+from .base import AUTH_PLUGIN_API_VERSION, LogoutResult, Principal, QuotaProfile
 
 IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
 
@@ -34,7 +34,6 @@ def _extract_ip(host: str | None) -> ipaddress.IPv4Address | ipaddress.IPv6Addre
     if not host:
         return None
     cleaned = host.strip()
-    # Strip IPv6 zone identifier if present
     if "%" in cleaned:
         cleaned = cleaned.split("%", 1)[0]
     try:
@@ -47,18 +46,16 @@ def _extract_ip(host: str | None) -> ipaddress.IPv4Address | ipaddress.IPv6Addre
 
 
 class ForwardAuthBackend:
-    """Trusts a reverse-proxy identity header ONLY when transport peer IP is in COLAB_TRUSTED_PROXIES.
-
-    Applies least-privilege by default (`user` role) unless the identity is explicitly
-    listed in `admin_users` / `COLAB_FORWARD_AUTH_ADMIN_USERS`, and defaults to stripping
-    all cookies across the proxy boundary so reverse-proxy SSO cookies never leak upstream.
-    """
+    """Trusts a reverse-proxy identity header ONLY when transport peer IP is in COLAB_TRUSTED_PROXIES."""
 
     mode: str = "forward_auth"
+    plugin_api_version: str = AUTH_PLUGIN_API_VERSION
     public_paths: tuple[str, ...] = ()
+    csrf_exempt_paths: tuple[str, ...] = ()
     can_logout: bool = False
     sensitive_cookies: tuple[str, ...] = ()
     default_deny_cookies: bool = True
+    login_url: str | None = None
 
     def __init__(
         self,
@@ -104,6 +101,9 @@ class ForwardAuthBackend:
             "x-real-ip",
             "remote-user",
             "forwarded",
+            "x-auth-request-user",
+            "x-auth-request-email",
+            "x-api-key",
         )
 
     def is_trusted_peer(self, host: str | None) -> bool:
@@ -145,6 +145,7 @@ class ForwardAuthBackend:
         return Principal(
             id=cleaned_user,
             roles=roles,
+            auth_mode="forward_auth",
             metadata={"via": "forward_auth", "peer": peer_host or ""},
         )
 
@@ -155,3 +156,41 @@ class ForwardAuthBackend:
     async def authenticate_ws(self, websocket: WebSocket) -> Principal | None:
         peer = websocket.client.host if websocket.client else None
         return self._authenticate(peer, websocket.headers)
+
+    async def is_principal_active(
+        self, principal: Principal, request: Request | None = None
+    ) -> bool:
+        return True
+
+    async def logout(self, request: Request, response: Response) -> LogoutResult:
+        return LogoutResult(ok=True, session_revoked=False, redirect_url=None)
+
+    def mount_routes(self, app: FastAPI) -> None:
+        return None
+
+    def resolve_login_url(self, request: Request) -> str | None:
+        return None
+
+    def resolve_admin_url(self, principal: Principal) -> str | None:
+        return None
+
+    def resolve_account_url(self, principal: Principal) -> str | None:
+        return None
+
+    async def get_quota_profile(self, principal_id: str) -> QuotaProfile | None:
+        return None
+
+    async def get_admin_badge_count(self, principal: Principal) -> int:
+        return 0
+
+    async def list_extra_presets(self, principal: Principal) -> list[dict[str, Any]]:
+        return []
+
+    async def health_check(self) -> dict[str, Any]:
+        return {"ok": True, "mode": self.mode}
+
+    async def startup(self, app_state: Any) -> None:
+        return None
+
+    async def shutdown(self) -> None:
+        return None

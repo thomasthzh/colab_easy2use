@@ -1,1362 +1,1024 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  AlertTriangle,
-  ArrowDown,
-  ArrowUp,
-  CheckCircle2,
+  Download,
   FileText,
+  ListOrdered,
   Pause,
   Play,
   Plus,
   RefreshCw,
   RotateCcw,
-  ShieldCheck,
   Trash2,
   XCircle,
 } from 'lucide-react';
-import { api } from '../api';
+import { api, ApiClientError, generateIdempotencyKey } from '../api';
+import {
+  cancelJob,
+  controlQueue,
+  createJob,
+  deleteJob,
+  downloadArtifact,
+  getJobs,
+  retryJob,
+} from '../api/datasets';
+import { LabEmptyState } from '../components/LabEmptyState';
+import { formatCuDisplay } from '../components/MetricNumber';
 import { Modal } from '../components/Modal';
-import type { TranslationDict } from '../i18n';
-import { CANONICAL_GPUS, formatCu } from '../math';
+import { datasetSyncStore, experimentDraftStore, toastStore, useStore } from '../stores';
 import type {
   AcceleratorId,
   BatchJob,
+  CreateJobPayload,
   DatasetItem,
   JobType,
+  Lang,
   OverviewState,
+  QuantMethod,
+  RoutePath,
 } from '../types';
 
 interface QueueViewProps {
-  state: OverviewState;
-  canAllocateGpu?: boolean;
-  t: TranslationDict;
-  onRequestStartWorkerGpu?: (gpu: AcceleratorId) => void;
-  onQueueChanged: () => void;
-  onToastSuccess: (msg: string) => void;
-  onToastError: (title: string, detail?: string) => void;
+  overview: OverviewState;
+  lang: Lang;
+  onNavigate?: (path: RoutePath) => void;
+  onInspectJobLogs: (jobId: string) => void;
+  onRequestStartWorkerGpu: (gpu: AcceleratorId) => void;
+  onRefreshState: (force?: boolean) => Promise<void>;
 }
 
-const DEFAULT_COMFY_API_PROMPT = JSON.stringify({
-  '1': {
-    class_type: 'CheckpointLoaderSimple',
-    inputs: { ckpt_name: 'sd_xl_base_1.0.safetensors' },
-  },
-  '2': {
-    class_type: 'CLIPTextEncode',
-    inputs: { text: 'precision telemetry cockpit, crisp studio lighting', clip: ['1', 1] },
-  },
-  '3': {
-    class_type: 'CLIPTextEncode',
-    inputs: { text: 'blurry, low quality, artifacts', clip: ['1', 1] },
-  },
-  '4': {
-    class_type: 'EmptyLatentImage',
-    inputs: { width: 1024, height: 1024, batch_size: 1 },
-  },
-  '5': {
-    class_type: 'KSampler',
-    inputs: {
-      seed: 42,
-      steps: 24,
-      cfg: 7.0,
-      sampler_name: 'euler',
-      scheduler: 'normal',
-      denoise: 1.0,
-      model: ['1', 0],
-      positive: ['2', 0],
-      negative: ['3', 0],
-      latent_image: ['4', 0],
-    },
-  },
-  '6': {
-    class_type: 'VAEDecode',
-    inputs: { samples: ['5', 0], vae: ['1', 2] },
-  },
-  '7': {
-    class_type: 'SaveImage',
-    inputs: { filename_prefix: 'colab_juicer', images: ['6', 0] },
-  },
-});
-
-type ComfyDataType =
-  | 'MODEL'
-  | 'CLIP'
-  | 'CLIP_VISION'
-  | 'VAE'
-  | 'CONDITIONING'
-  | 'LATENT'
-  | 'IMAGE'
-  | 'VIDEO'
-  | 'MASK'
-  | 'AUDIO'
-  | 'CONTROL_NET'
-  | 'UPSCALE_MODEL'
-  | 'FLOAT';
-
-const KNOWN_COMFY_NODE_OUTPUTS: Record<string, readonly ComfyDataType[]> = {
-  CheckpointLoaderSimple: ['MODEL', 'CLIP', 'VAE'],
-  CheckpointLoader: ['MODEL', 'CLIP', 'VAE'],
-  unCLIPCheckpointLoader: ['MODEL', 'CLIP', 'VAE', 'CLIP_VISION'],
-  UNETLoader: ['MODEL'],
-  DiffusionModelLoader: ['MODEL'],
-  CLIPLoader: ['CLIP'],
-  DualCLIPLoader: ['CLIP'],
-  TripleCLIPLoader: ['CLIP'],
-  VAELoader: ['VAE'],
-  ControlNetLoader: ['CONTROL_NET'],
-  UpscaleModelLoader: ['UPSCALE_MODEL'],
-  LoraLoader: ['MODEL', 'CLIP'],
-  LoraLoaderModelOnly: ['MODEL'],
-  CLIPTextEncode: ['CONDITIONING'],
-  CLIPSetLastLayer: ['CLIP'],
-  ConditioningCombine: ['CONDITIONING'],
-  ConditioningConcat: ['CONDITIONING'],
-  ConditioningAverage: ['CONDITIONING'],
-  ConditioningZeroOut: ['CONDITIONING'],
-  ConditioningSetArea: ['CONDITIONING'],
-  ConditioningSetMask: ['CONDITIONING'],
-  ControlNetApply: ['CONDITIONING'],
-  ControlNetApplyAdvanced: ['CONDITIONING', 'CONDITIONING'],
-  EmptyLatentImage: ['LATENT'],
-  EmptySD3LatentImage: ['LATENT'],
-  EmptyHunyuanLatentVideo: ['LATENT'],
-  LatentUpscale: ['LATENT'],
-  LatentUpscaleBy: ['LATENT'],
-  LatentComposite: ['LATENT'],
-  SetLatentNoiseMask: ['LATENT'],
-  KSampler: ['LATENT'],
-  KSamplerAdvanced: ['LATENT'],
-  SamplerCustom: ['LATENT', 'LATENT'],
-  SamplerCustomAdvanced: ['LATENT', 'LATENT'],
-  VAEDecode: ['IMAGE'],
-  VAEDecodeTiled: ['IMAGE'],
-  VAEEncode: ['LATENT'],
-  VAEEncodeTiled: ['LATENT'],
-  VAEEncodeForInpaint: ['LATENT'],
-  LoadImage: ['IMAGE', 'MASK'],
-  LoadImageMask: ['MASK'],
-  ImageScale: ['IMAGE'],
-  ImageScaleBy: ['IMAGE'],
-  ImageUpscaleWithModel: ['IMAGE'],
-  ImageInvert: ['IMAGE'],
-  ImageBatch: ['IMAGE'],
-  ImagePadForOutpaint: ['IMAGE'],
-  CreateVideo: ['VIDEO'],
-  LoadVideo: ['VIDEO'],
-  GetVideoComponents: ['IMAGE', 'AUDIO', 'FLOAT'],
-  PreviewImage: [],
-  SaveImage: [],
-  SaveAnimatedWEBP: [],
-  SaveAnimatedPNG: [],
-  SaveVideo: [],
-  SaveWEBM: [],
-  VHS_VideoCombine: [],
-  SaveLatent: [],
-  SaveAudio: [],
+const JOB_STATE_META: Record<string, { zh: string; en: string; badge: string }> = {
+  QUEUED: { zh: '排队中', en: 'QUEUED', badge: 'lab-badge-neutral' },
+  WAITING_GPU: { zh: '等待算力', en: 'WAITING_GPU', badge: 'lab-badge-notice' },
+  RUNNING: { zh: '运行中', en: 'RUNNING', badge: 'lab-badge-active' },
+  CANCELLING: { zh: '取消中', en: 'CANCELLING', badge: 'lab-badge-warn' },
+  BLOCKED_QUOTA: { zh: '配额受限', en: 'BLOCKED_QUOTA', badge: 'lab-badge-warn' },
+  RECOVERING: { zh: '恢复中', en: 'RECOVERING', badge: 'lab-badge-warn' },
+  VERIFYING_ARTIFACT: { zh: '校验产物', en: 'VERIFYING_ARTIFACT', badge: 'lab-badge-notice' },
+  RETRYABLE: { zh: '待重试', en: 'RETRYABLE', badge: 'lab-badge-warn' },
+  RECOVERY_PENDING: { zh: '待恢复确认', en: 'RECOVERY_PENDING', badge: 'lab-badge-warn' },
+  SUCCEEDED: { zh: '已完成', en: 'SUCCEEDED', badge: 'lab-badge-live' },
+  FAILED: { zh: '失败', en: 'FAILED', badge: 'lab-badge-danger' },
+  CANCELLED: { zh: '已取消', en: 'CANCELLED', badge: 'lab-badge-neutral' },
+  PAUSED: { zh: '已暂停', en: 'PAUSED', badge: 'lab-badge-neutral' },
 };
+const DEFAULT_MODULES = ['q_proj', 'k_proj', 'v_proj', 'o_proj'];
+const ALL_MODULES = [
+  'q_proj',
+  'k_proj',
+  'v_proj',
+  'o_proj',
+  'gate_proj',
+  'up_proj',
+  'down_proj',
+];
 
-const KNOWN_COMFY_INPUT_TYPES: Record<string, Readonly<Record<string, ComfyDataType>>> = {
-  CLIPTextEncode: { clip: 'CLIP' },
-  CLIPSetLastLayer: { clip: 'CLIP' },
-  LoraLoader: { model: 'MODEL', clip: 'CLIP' },
-  LoraLoaderModelOnly: { model: 'MODEL' },
-  ConditioningCombine: { conditioning_1: 'CONDITIONING', conditioning_2: 'CONDITIONING' },
-  ConditioningConcat: { conditioning_to: 'CONDITIONING', conditioning_from: 'CONDITIONING' },
-  ConditioningAverage: { conditioning_to: 'CONDITIONING', conditioning_from: 'CONDITIONING' },
-  ConditioningZeroOut: { conditioning: 'CONDITIONING' },
-  ConditioningSetArea: { conditioning: 'CONDITIONING' },
-  ConditioningSetMask: { conditioning: 'CONDITIONING', mask: 'MASK' },
-  ControlNetApply: { conditioning: 'CONDITIONING', control_net: 'CONTROL_NET', image: 'IMAGE' },
-  ControlNetApplyAdvanced: {
-    positive: 'CONDITIONING',
-    negative: 'CONDITIONING',
-    control_net: 'CONTROL_NET',
-    image: 'IMAGE',
-    vae: 'VAE',
-  },
-  KSampler: {
-    model: 'MODEL',
-    positive: 'CONDITIONING',
-    negative: 'CONDITIONING',
-    latent_image: 'LATENT',
-  },
-  KSamplerAdvanced: {
-    model: 'MODEL',
-    positive: 'CONDITIONING',
-    negative: 'CONDITIONING',
-    latent_image: 'LATENT',
-  },
-  VAEDecode: { samples: 'LATENT', vae: 'VAE' },
-  VAEDecodeTiled: { samples: 'LATENT', vae: 'VAE' },
-  VAEEncode: { pixels: 'IMAGE', vae: 'VAE' },
-  VAEEncodeTiled: { pixels: 'IMAGE', vae: 'VAE' },
-  VAEEncodeForInpaint: { pixels: 'IMAGE', vae: 'VAE', mask: 'MASK' },
-  LatentUpscale: { samples: 'LATENT' },
-  LatentUpscaleBy: { samples: 'LATENT' },
-  LatentComposite: { samples_to: 'LATENT', samples_from: 'LATENT' },
-  SetLatentNoiseMask: { samples: 'LATENT', mask: 'MASK' },
-  ImageScale: { image: 'IMAGE' },
-  ImageScaleBy: { image: 'IMAGE' },
-  ImageUpscaleWithModel: { upscale_model: 'UPSCALE_MODEL', image: 'IMAGE' },
-  ImageInvert: { image: 'IMAGE' },
-  ImageBatch: { image1: 'IMAGE', image2: 'IMAGE' },
-  ImagePadForOutpaint: { image: 'IMAGE' },
-  CreateVideo: { images: 'IMAGE', audio: 'AUDIO' },
-  GetVideoComponents: { video: 'VIDEO' },
-  SaveImage: { images: 'IMAGE' },
-  PreviewImage: { images: 'IMAGE' },
-  SaveAnimatedWEBP: { images: 'IMAGE' },
-  SaveAnimatedPNG: { images: 'IMAGE' },
-  SaveVideo: { video: 'VIDEO' },
-  SaveWEBM: { images: 'IMAGE' },
-  VHS_VideoCombine: { images: 'IMAGE', audio: 'AUDIO' },
-  SaveLatent: { samples: 'LATENT' },
-  SaveAudio: { audio: 'AUDIO' },
-};
-
-// P1-14, NEW-13 & NEW-14: Mandatory link inputs matching pinned ComfyUI nodes.py & comfy_extras/nodes_video.py
-const KNOWN_COMFY_REQUIRED_LINK_INPUTS: Readonly<Record<string, readonly string[]>> = {
-  CLIPTextEncode: ['clip'],
-  CLIPSetLastLayer: ['clip'],
-  LoraLoader: ['model', 'clip'],
-  LoraLoaderModelOnly: ['model'],
-  ConditioningCombine: ['conditioning_1', 'conditioning_2'],
-  ConditioningConcat: ['conditioning_to', 'conditioning_from'],
-  ConditioningAverage: ['conditioning_to', 'conditioning_from'],
-  ConditioningZeroOut: ['conditioning'],
-  ConditioningSetArea: ['conditioning'],
-  ConditioningSetMask: ['conditioning', 'mask'],
-  ControlNetApply: ['conditioning', 'control_net', 'image'],
-  ControlNetApplyAdvanced: ['positive', 'negative', 'control_net', 'image'],
-  KSampler: ['model', 'positive', 'negative', 'latent_image'],
-  KSamplerAdvanced: ['model', 'positive', 'negative', 'latent_image'],
-  VAEDecode: ['samples', 'vae'],
-  VAEDecodeTiled: ['samples', 'vae'],
-  VAEEncode: ['pixels', 'vae'],
-  VAEEncodeTiled: ['pixels', 'vae'],
-  VAEEncodeForInpaint: ['pixels', 'vae', 'mask'],
-  LatentUpscale: ['samples'],
-  LatentUpscaleBy: ['samples'],
-  LatentComposite: ['samples_to', 'samples_from'],
-  SetLatentNoiseMask: ['samples', 'mask'],
-  ImageScale: ['image'],
-  ImageScaleBy: ['image'],
-  ImageUpscaleWithModel: ['upscale_model', 'image'],
-  ImageInvert: ['image'],
-  ImageBatch: ['image1', 'image2'],
-  ImagePadForOutpaint: ['image'],
-  CreateVideo: ['images'],
-  GetVideoComponents: ['video'],
-  PreviewImage: ['images'],
-  SaveImage: ['images'],
-  SaveAnimatedWEBP: ['images'],
-  SaveAnimatedPNG: ['images'],
-  SaveVideo: ['video'],
-  SaveWEBM: ['images'],
-  VHS_VideoCombine: ['images'],
-  SaveLatent: ['samples'],
-  SaveAudio: ['audio'],
-};
-
-// P1-14: Exact durable output classes matching `backend/colab_easy2use/services/scheduler.py:113-134`
-// (PreviewImage and intermediate nodes like ConditioningCombine are NEVER treated as durable batch outputs!)
-const DURABLE_COMFY_SAVE_CLASSES: ReadonlySet<string> = new Set([
-  'SaveImage',
-  'SaveLatent',
-  'SaveAnimatedWEBP',
-  'SaveAnimatedPNG',
-  'SaveVideo',
-  'SaveWEBM',
-  'VHS_VideoCombine',
-  'SaveAudio',
-]);
-
-function inferUnknownNodeMediaType(classType: string): ComfyDataType | null {
-  if (/(EmptyLatent|LatentUpscale|KSampler|VAEEncode)/i.test(classType)) return 'LATENT';
-  if (/CLIPTextEncode|Conditioning/i.test(classType)) return 'CONDITIONING';
-  if (/VAELoader/i.test(classType)) return 'VAE';
-  if (/CLIPLoader/i.test(classType)) return 'CLIP';
-  if (/UNETLoader/i.test(classType)) return 'MODEL';
-  if (/(CreateVideo|LoadVideo)/i.test(classType)) return 'VIDEO';
-  if (/(LoadAudio|EmptyAudio)/i.test(classType)) return 'AUDIO';
-  if (/VAEDecode|LoadImage|ImageScale/i.test(classType)) return 'IMAGE';
-  return null;
-}
-
-function isValidComfyNodeLink(
-  val: unknown,
-  selfId: string,
-  nodeIds: ReadonlySet<string>
-): val is [string, number] {
-  return (
-    Array.isArray(val) &&
-    val.length === 2 &&
-    typeof val[0] === 'string' &&
-    val[0] !== selfId &&
-    nodeIds.has(val[0]) &&
-    typeof val[1] === 'number' &&
-    Number.isInteger(val[1]) &&
-    val[1] >= 0
-  );
-}
-
-function isCompatibleComfyEdge(
-  sourceClassType: string,
-  slotIdx: number,
-  consumerClassType: string,
-  inputKey: string
-): boolean {
-  const knownOutputs = KNOWN_COMFY_NODE_OUTPUTS[sourceClassType];
-  let producedType: ComfyDataType | null = null;
-  if (knownOutputs !== undefined) {
-    if (slotIdx >= knownOutputs.length) {
-      return false;
-    }
-    producedType = knownOutputs[slotIdx] ?? null;
-  } else {
-    if (slotIdx >= 16) return false;
-    producedType = inferUnknownNodeMediaType(sourceClassType);
-  }
-
-  const expectedType =
-    KNOWN_COMFY_INPUT_TYPES[consumerClassType]?.[inputKey] ??
-    (inputKey === 'video'
-      ? 'VIDEO'
-      : inputKey === 'images' || inputKey === 'image' || inputKey === 'pixels'
-        ? 'IMAGE'
-        : inputKey === 'samples' || inputKey === 'latent_image'
-          ? 'LATENT'
-          : inputKey === 'audio'
-            ? 'AUDIO'
-            : inputKey === 'vae'
-              ? 'VAE'
-              : inputKey === 'clip'
-                ? 'CLIP'
-                : inputKey === 'model'
-                  ? 'MODEL'
-                  : inputKey === 'mask'
-                    ? 'MASK'
-                    : inputKey === 'control_net'
-                      ? 'CONTROL_NET'
-                      : inputKey === 'upscale_model'
-                        ? 'UPSCALE_MODEL'
-                        : inputKey === 'conditioning' ||
-                            inputKey.startsWith('conditioning_') ||
-                            inputKey === 'positive' ||
-                            inputKey === 'negative'
-                          ? 'CONDITIONING'
-                          : null);
-
-  if (producedType !== null && expectedType !== null && producedType !== expectedType) {
-    return false;
-  }
-  return true;
-}
-
-function isExecutableComfyApiWorkflow(raw: unknown): raw is Record<string, unknown> {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    return false;
-  }
-  const entries = Object.entries(raw as Record<string, unknown>);
-  if (entries.length === 0) return false;
-
-  const nodeIds = new Set<string>(entries.map(([id]) => id));
-  const classTypeById = new Map<string, string>();
-
-  for (const [nodeId, nodeVal] of entries) {
-    if (!nodeVal || typeof nodeVal !== 'object' || Array.isArray(nodeVal)) {
-      return false;
-    }
-    const node = nodeVal as Record<string, unknown>;
-    const classType = node.class_type;
-    const inputs = node.inputs;
-    if (typeof classType !== 'string' || !classType.trim()) {
-      return false;
-    }
-    if (!inputs || typeof inputs !== 'object' || Array.isArray(inputs)) {
-      return false;
-    }
-    classTypeById.set(nodeId, classType.trim());
-  }
-
-  const adjacency = new Map<string, string[]>();
-  let hasDurableSaveOutputNode = false;
-
-  for (const [nodeId, nodeVal] of entries) {
-    const node = nodeVal as Record<string, unknown>;
-    const ct = classTypeById.get(nodeId)!;
-    const inputMap = node.inputs as Record<string, unknown>;
-    const deps: string[] = [];
-
-    const knownTypedInputs = KNOWN_COMFY_INPUT_TYPES[ct];
-    const requiredLinks = KNOWN_COMFY_REQUIRED_LINK_INPUTS[ct];
-    if (requiredLinks) {
-      for (const reqKey of requiredLinks) {
-        if (!isValidComfyNodeLink(inputMap[reqKey], nodeId, nodeIds)) {
-          return false;
-        }
-      }
-    }
-
-    for (const [inputKey, inputVal] of Object.entries(inputMap)) {
-      // Any known typed media input slot MUST be a valid [sourceId, slotIdx] node link, never a literal primitive!
-      if (knownTypedInputs && knownTypedInputs[inputKey] !== undefined && !Array.isArray(inputVal)) {
-        return false;
-      }
-      if (Array.isArray(inputVal)) {
-        if (!isValidComfyNodeLink(inputVal, nodeId, nodeIds)) {
-          return false;
-        }
-        const [srcId, slotIdx] = inputVal;
-        const srcClass = classTypeById.get(srcId)!;
-        if (!isCompatibleComfyEdge(srcClass, slotIdx, ct, inputKey)) {
-          return false;
-        }
-        deps.push(srcId);
-      }
-    }
-    adjacency.set(nodeId, deps);
-
-    // P1-14 & NEW-14: Require at least one genuine durable Save node matching backend scheduler & ComfyUI SaveVideo VIDEO schema
-    if (ct !== 'PreviewImage' && (DURABLE_COMFY_SAVE_CLASSES.has(ct) || ct.startsWith('Save'))) {
-      if (deps.length === 0) {
-        return false;
-      }
-      hasDurableSaveOutputNode = true;
-    }
-  }
-
-  if (!hasDurableSaveOutputNode) return false;
-
-  // Verify DAG cycle freedom
-  const visitState = new Map<string, 0 | 1 | 2>();
-  const hasCycle = (id: string): boolean => {
-    const st = visitState.get(id) ?? 0;
-    if (st === 1) return true;
-    if (st === 2) return false;
-    visitState.set(id, 1);
-    for (const dep of adjacency.get(id) ?? []) {
-      if (hasCycle(dep)) return true;
-    }
-    visitState.set(id, 2);
-    return false;
-  };
-  for (const id of nodeIds) {
-    if (hasCycle(id)) return false;
-  }
-
-  return true;
-}
-
-const DEFAULT_TARGET_BY_TYPE: Record<JobType, string> = {
-  lora_finetune: 'Qwen/Qwen2.5-7B-Instruct',
-  hf_download: 'Qwen/Qwen2.5-7B-Instruct',
-  custom_python: 'import torch; print("CUDA available:", torch.cuda.is_available())',
-  comfy_batch: DEFAULT_COMFY_API_PROMPT,
-};
-
+/**
+ * Unattended Batch Queue View (Blueprint Section 5.5):
+ * - Prefills FULL ExperimentSpec hyperparameters from experimentDraftStore (ZERO hardcoded lora_rank:16).
+ * - Sends expected_dataset_sha256 for immutable dataset_snapshots binding at enqueue time.
+ * - Uses explicit OCC expected_revision on queue controls and job patches.
+ * - Supports offline artifact download via GET /api/v1/artifacts/{id}/download even when GPU is stopped.
+ */
 export const QueueView: React.FC<QueueViewProps> = ({
-  state,
-  canAllocateGpu = false,
-  t,
+  overview,
+  lang,
+  onNavigate,
+  onInspectJobLogs,
   onRequestStartWorkerGpu,
-  onQueueChanged,
-  onToastSuccess,
-  onToastError,
+  onRefreshState,
 }) => {
+  const isZh = lang === 'zh';
+  const draft = useStore(experimentDraftStore);
+  const dsSync = useStore(datasetSyncStore);
+
   const [jobs, setJobs] = useState<BatchJob[]>([]);
-  const [jobsLoading, setJobsLoading] = useState<boolean>(true);
-  const [jobsLoadError, setJobsLoadError] = useState<string | null>(null);
-  const [paused, setPaused] = useState<boolean>(state.queue.paused);
-  const [autoStopOnDrain, setAutoStopOnDrain] = useState<boolean>(state.queue.auto_stop_on_drain);
-  const [estimatedTotalCu, setEstimatedTotalCu] = useState<number>(0);
-  const [datasets, setDatasets] = useState<DatasetItem[]>([]);
-  const [datasetsLoading, setDatasetsLoading] = useState<boolean>(true);
-  const [datasetsError, setDatasetsError] = useState<string | null>(null);
+  const [paused, setPaused] = useState(overview.queue.paused);
+  const [autoStop, setAutoStop] = useState(overview.queue.auto_stop_on_drain);
+  const [queueRev, setQueueRev] = useState<number>(overview.queue.revision ?? 1);
+  const [loading, setLoading] = useState(true);
+  const [loadErr, setLoadErr] = useState<string | null>(null);
+  const [datasets, setDatasets] = useState<DatasetItem[]>(dsSync.items);
 
   // Create Job Modal state
   const [createOpen, setCreateOpen] = useState(false);
   const [jobName, setJobName] = useState('');
   const [jobType, setJobType] = useState<JobType>('lora_finetune');
-  const [accelPref, setAccelPref] = useState<AcceleratorId>('L4');
-  const [datasetId, setDatasetId] = useState<string>('');
-  const [maxRetries, setMaxRetries] = useState<number>(2);
-  const [estCu, setEstCu] = useState<number>(1.6);
-  const [paramText, setParamText] = useState<string>(DEFAULT_TARGET_BY_TYPE.lora_finetune);
-  const [formError, setFormError] = useState<string | null>(null);
+  const [accPref, setAccPref] = useState<AcceleratorId>('L4');
+  const [selectedDsId, setSelectedDsId] = useState<string>('');
+  const [estCu, setEstCu] = useState<number | null>(null);
+  const fetchSeqRef = useRef(0);
+  const [modelId, setModelId] = useState('Qwen/Qwen2.5-7B-Instruct');
+  const [loraRank, setLoraRank] = useState<number>(32);
+  const [loraAlpha, setLoraAlpha] = useState<number>(64);
+  const [rsLora, setRsLora] = useState<boolean>(false);
+  const [targetModules, setTargetModules] = useState<string[]>(DEFAULT_MODULES);
+  const [quant, setQuant] = useState<QuantMethod>('nf4');
+  const [seqLen, setSeqLen] = useState<number>(2048);
+  const [batchSize, setBatchSize] = useState<number>(2);
+  const [customScript, setCustomScript] = useState('');
+  const [repoId, setRepoId] = useState('');
+  const [comfyWorkflow, setComfyWorkflow] = useState('{}');
   const [submitting, setSubmitting] = useState(false);
+  const [formErr, setFormErr] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<BatchJob | null>(null);
+  const jobIdemKeyRef = useRef<string>('');
+  const canManageQueue = overview.user.capabilities?.manage_settings === true;
 
-  // Cancel-first delete job confirmation modal
-  const [pendingDeleteJob, setPendingDeleteJob] = useState<BatchJob | null>(null);
-  const [deletingBusy, setDeletingBusy] = useState(false);
-
-  // Live-updating job logs modal
-  const [selectedLogJobId, setSelectedLogJobId] = useState<string | null>(null);
-  const selectedLogJob = useMemo(
-    () => (selectedLogJobId ? jobs.find((j) => j.id === selectedLogJobId) ?? null : null),
-    [jobs, selectedLogJobId]
-  );
-
-  const loadJobs = useCallback(async () => {
+  const fetchQueue = useCallback(async () => {
+    const seq = ++fetchSeqRef.current;
+    setLoading(true);
+    setLoadErr(null);
     try {
-      const res = await api.getJobs();
+      const res = await getJobs();
+      if (seq !== fetchSeqRef.current) return;
       setJobs(res.items);
       setPaused(res.paused);
-      setAutoStopOnDrain(res.auto_stop_on_drain);
-      setEstimatedTotalCu(res.estimated_total_cu);
-      setJobsLoadError(null);
+      setAutoStop(res.auto_stop_on_drain);
+      if (res.revision !== undefined) setQueueRev(res.revision);
     } catch (err) {
-      setJobsLoadError(err instanceof Error ? err.message : t.queueLoadError);
+      if (seq !== fetchSeqRef.current) return;
+      setLoadErr(
+        err instanceof ApiClientError
+          ? err.message
+          : isZh
+            ? '无法加载批处理队列'
+            : 'Failed to load batch queue'
+      );
     } finally {
-      setJobsLoading(false);
+      if (seq === fetchSeqRef.current) setLoading(false);
     }
-  }, [t.queueLoadError]);
+  }, [isZh]);
 
-  const loadDatasets = useCallback(async () => {
-    setDatasetsLoading(true);
+  const fetchDatasets = useCallback(async () => {
     try {
       const items = await api.getDatasets();
       setDatasets(items);
-      setDatasetsError(null);
-    } catch (err) {
-      setDatasetsError(err instanceof Error ? err.message : t.queueDatasetLoadErr);
-    } finally {
-      setDatasetsLoading(false);
+    } catch {
+      // keep cached datasets
     }
-  }, [t.queueDatasetLoadErr]);
+  }, []);
 
   useEffect(() => {
-    void loadJobs();
-    void loadDatasets();
-    const timer = window.setInterval(() => {
-      void loadJobs();
-    }, 2500);
-    return () => window.clearInterval(timer);
-  }, [loadJobs, loadDatasets]);
+    void fetchQueue();
+    void fetchDatasets();
+  }, [fetchQueue, fetchDatasets]);
 
-  const orderedJobs = useMemo(() => {
-    const rankGroup = (status: string): number => {
-      if (status === 'RUNNING') return 0;
-      if (status === 'QUEUED' || status === 'WAITING_GPU') return 1;
-      if (status === 'PAUSED') return 2;
-      return 3;
-    };
-    return [...jobs].sort((a, b) => {
-      const ga = rankGroup(a.status);
-      const gb = rankGroup(b.status);
-      if (ga !== gb) return ga - gb;
-      if (ga === 1 || ga === 2) {
-        if (b.priority !== a.priority) return b.priority - a.priority;
-        return String(a.created_at).localeCompare(String(b.created_at));
-      }
-      return String(b.created_at).localeCompare(String(a.created_at));
-    });
-  }, [jobs]);
+  // Auto-populate form from staged ExperimentSpec (0-CU LearnView -> Compile -> Queue)
+  const applyDraftToForm = useCallback(() => {
+    const spec = draft.spec;
+    if (
+      !spec ||
+      draft.compiled?.queue_eligible === false ||
+      (spec.task_type !== 'lora_finetune' &&
+        spec.task_type !== 'comfy_batch' &&
+        spec.task_type !== 'full_finetune')
+    ) {
+      return;
+    }
+    setModelId(spec.model_id || 'Qwen/Qwen2.5-7B-Instruct');
+    const isComfy = spec.task_type === 'comfy_batch';
+    setJobType(isComfy ? 'comfy_batch' : 'lora_finetune');
+    if (spec.recommended_accelerator) {
+      setAccPref(spec.recommended_accelerator as AcceleratorId);
+    }
+    if (typeof spec.lora_rank === 'number') setLoraRank(spec.lora_rank);
+    if (typeof spec.lora_alpha === 'number') setLoraAlpha(spec.lora_alpha);
+    if (typeof spec.rs_lora === 'boolean') setRsLora(spec.rs_lora);
+    if (Array.isArray(spec.target_modules) && spec.target_modules.length > 0) {
+      setTargetModules(spec.target_modules);
+    }
+    if (spec.quant) setQuant(spec.quant);
+    if (typeof spec.seq_len === 'number') setSeqLen(spec.seq_len);
+    if (typeof spec.batch_size === 'number') setBatchSize(spec.batch_size);
+    if (spec.dataset_id) setSelectedDsId(spec.dataset_id);
+    if (draft.compiled?.quote.total_reservation_cu) {
+      setEstCu(Number(draft.compiled.quote.total_reservation_cu.toFixed(4)));
+    } else {
+      setEstCu(null);
+    }
+    if (isComfy) {
+      const preset = draft.compiled?.comfy_preset as Record<string, unknown> | null | undefined;
+      const jobPayload = draft.compiled?.job_payload as Record<string, unknown> | null | undefined;
+      const wf =
+        preset?.comfy_workflow ??
+        jobPayload?.workflow ?? {
+          '1': {
+            class_type: 'KSampler',
+            inputs: {
+              steps: spec.diffusion_steps ?? 24,
+              cfg: spec.diffusion_cfg ?? 7.0,
+              seed: spec.diffusion_seed ?? 42,
+              sampler_name: spec.nfe_one_distilled ? 'euler' : 'ddim',
+            },
+          },
+          '2': {
+            class_type: 'EmptyLatentImage',
+            inputs: {
+              width: spec.diffusion_width ?? 1024,
+              height: spec.diffusion_height ?? 1024,
+              batch_size: spec.diffusion_frames ?? 1,
+            },
+          },
+        };
+      setComfyWorkflow(typeof wf === 'string' ? wf : JSON.stringify(wf, null, 2));
+      setJobName(
+        `${spec.diffusion_model_family ?? 'diff'}-${spec.diffusion_width ?? 1024}x${spec.diffusion_height ?? 1024}-${spec.diffusion_steps ?? 24}st`
+      );
+    } else {
+      setJobName(
+        `${spec.model_id.split('/').pop() ?? 'exp'}-r${spec.lora_rank ?? loraRank}-${spec.quant ?? quant}`
+      );
+    }
+    setCreateOpen(true);
+  }, [draft, loraRank, quant]);
 
-  const handleToggleAutoStop = async () => {
-    const next = !autoStopOnDrain;
-    setAutoStopOnDrain(next);
+  const handleControl = async (
+    action: 'pause' | 'resume' | 'set_auto_stop',
+    nextAutoStop?: boolean
+  ) => {
     try {
-      await api.controlQueue('toggle_auto_stop', next);
-      onQueueChanged();
+      await controlQueue(action, {
+        autoStopOnDrain: nextAutoStop,
+        expectedRevision: queueRev,
+      });
+      await fetchQueue();
+      await onRefreshState(true);
     } catch (err) {
-      setAutoStopOnDrain(!next);
-      onToastError(t.autoStopDrainTitle, err instanceof Error ? err.message : undefined);
+      toastStore.push({
+        level: 'error',
+        title: isZh ? '队列控制更新失败' : 'Queue control update failed',
+        detail: err instanceof ApiClientError ? err.message : undefined,
+      });
     }
-  };
-
-  const handleTogglePause = async () => {
-    const action = paused ? 'resume' : 'pause';
-    setPaused(!paused);
-    try {
-      await api.controlQueue(action);
-      await loadJobs();
-      onQueueChanged();
-    } catch (err) {
-      setPaused(paused);
-      onToastError(t.queueTitle, err instanceof Error ? err.message : undefined);
-    }
-  };
-
-  const buildDiscriminatedPayload = (
-    jt: JobType,
-    target: string
-  ): { payload: Record<string, unknown> | null; errorMsg?: string } => {
-    const clean = target.trim();
-    if (!clean) {
-      return { payload: null, errorMsg: t.createJobPayloadRequiredErr };
-    }
-    if (jt === 'hf_download') {
-      return { payload: { repo_id: clean } };
-    }
-    if (jt === 'custom_python') {
-      return { payload: { script: clean } };
-    }
-    if (jt === 'lora_finetune') {
-      return { payload: { model: clean, lora_rank: 16 } };
-    }
-    // comfy_batch: must be an executable ComfyUI API JSON node graph {...} (with Save/Preview/Output node) OR an explicit remote .json file path
-    if (clean.startsWith('{')) {
-      try {
-        const parsed = JSON.parse(clean) as unknown;
-        if (isExecutableComfyApiWorkflow(parsed)) {
-          return { payload: { workflow: parsed } };
-        }
-      } catch {
-        return { payload: null, errorMsg: t.createJobComfyInvalidErr };
-      }
-      return { payload: null, errorMsg: t.createJobComfyInvalidErr };
-    }
-    if (clean.startsWith('/') && clean.toLowerCase().endsWith('.json')) {
-      return { payload: { workflow_path: clean } };
-    }
-    return { payload: null, errorMsg: t.createJobComfyInvalidErr };
   };
 
   const handleCreateJob = async (e: React.FormEvent) => {
     e.preventDefault();
-    const { payload, errorMsg } = buildDiscriminatedPayload(jobType, paramText);
-    if (!payload) {
-      setFormError(errorMsg ?? t.createJobPayloadRequiredErr);
+    if (!jobName.trim()) {
+      setFormErr(isZh ? '请输入任务名称' : 'Job name is required');
       return;
     }
-    const cleanName = jobName.trim() || `${jobType}-${Date.now().toString().slice(-4)}`;
-    setFormError(null);
+    const chosenDataset = datasets.find((d) => d.id === selectedDsId) ?? null;
+    const expectedSha = selectedDsId
+      ? selectedDsId === draft.spec?.dataset_id && draft.spec?.dataset_sha256
+        ? draft.spec.dataset_sha256
+        : (chosenDataset?.sha256 ?? null)
+      : null;
+
+    let payload: CreateJobPayload['payload'];
+    if (jobType === 'lora_finetune') {
+      const spec = draft.spec;
+      const draftUnchanged = Boolean(
+        spec &&
+          draft.compiled?.llama_factory_yaml &&
+          modelId.trim() === spec.model_id &&
+          loraRank === (spec.lora_rank ?? loraRank) &&
+          loraAlpha === (spec.lora_alpha ?? loraAlpha) &&
+          rsLora === Boolean(spec.rs_lora) &&
+          quant === (spec.quant ?? quant) &&
+          seqLen === (spec.seq_len ?? seqLen) &&
+          batchSize === (spec.batch_size ?? batchSize) &&
+          targetModules.join(',') === (spec.target_modules ?? targetModules).join(',')
+      );
+      payload = {
+        model: modelId.trim(),
+        ...(spec?.task_type === 'full_finetune' ? { task_type: 'full_finetune' } : {}),
+        lora_rank: loraRank,
+        lora_alpha: loraAlpha,
+        rs_lora: rsLora,
+        target_modules: targetModules,
+        quant,
+        seq_len: seqLen,
+        batch_size: batchSize,
+        ...(expectedSha ? { dataset_snapshot_sha256: expectedSha } : {}),
+        ...(draftUnchanged ? { llamafactory_yaml: draft.compiled!.llama_factory_yaml } : {}),
+      };
+    } else if (jobType === 'comfy_batch') {
+      try {
+        const parsed = comfyWorkflow.trim().startsWith('/')
+          ? comfyWorkflow.trim()
+          : JSON.parse(comfyWorkflow);
+        const s = draft.spec;
+        payload = {
+          workflow: parsed,
+          ...(s?.diffusion_model_family ? { diffusion_model_family: s.diffusion_model_family } : {}),
+          ...(s?.diffusion_steps !== undefined ? { diffusion_steps: s.diffusion_steps } : {}),
+          ...(s?.diffusion_cfg !== undefined ? { diffusion_cfg: s.diffusion_cfg } : {}),
+          ...(s?.diffusion_eta !== undefined ? { diffusion_eta: s.diffusion_eta } : {}),
+          ...(s?.diffusion_width !== undefined
+            ? { diffusion_width: s.diffusion_width, width: s.diffusion_width }
+            : {}),
+          ...(s?.diffusion_height !== undefined
+            ? { diffusion_height: s.diffusion_height, height: s.diffusion_height }
+            : {}),
+          ...(s?.diffusion_frames !== undefined
+            ? { diffusion_frames: s.diffusion_frames, frames: s.diffusion_frames }
+            : {}),
+          ...(s?.diffusion_seed !== undefined
+            ? { diffusion_seed: s.diffusion_seed, seed: s.diffusion_seed }
+            : {}),
+          ...(s?.nfe_one_distilled !== undefined ? { nfe_one_distilled: s.nfe_one_distilled } : {}),
+        };
+      } catch {
+        setFormErr(isZh ? '请输入合法的 JSON 工作流或远端路径' : 'Provide valid JSON workflow or remote path');
+        return;
+      }
+    } else if (jobType === 'hf_download') {
+      if (!repoId.trim()) {
+        setFormErr(isZh ? '请输入 HuggingFace 仓库 ID' : 'Enter HuggingFace repo_id');
+        return;
+      }
+      payload = { repo_id: repoId.trim() };
+    } else {
+      if (!customScript.trim()) {
+        setFormErr(isZh ? '请输入 Python 执行脚本' : 'Enter Python script');
+        return;
+      }
+      payload = { script: customScript };
+    }
+
+    const submittedDraftRevision = draft.draftRevision;
     setSubmitting(true);
+    setFormErr(null);
+    if (!jobIdemKeyRef.current) {
+      jobIdemKeyRef.current = generateIdempotencyKey('job');
+    }
     try {
-      await api.createJob({
-        name: cleanName,
-        job_type: jobType,
-        accelerator_pref: accelPref,
-        dataset_id: datasetId || null,
-        priority: 50,
-        max_retries: Math.min(5, Math.max(0, maxRetries)),
-        estimated_cu: Math.max(0.1, estCu),
-        payload,
-      });
+      await createJob(
+        {
+          name: jobName.trim(),
+          job_type: jobType,
+          accelerator_pref: accPref,
+          dataset_id: selectedDsId || null,
+          expected_dataset_sha256: expectedSha,
+          ...(estCu !== null && Number.isFinite(estCu) ? { estimated_cu: estCu } : {}),
+          payload,
+        },
+        jobIdemKeyRef.current
+      );
+      jobIdemKeyRef.current = '';
       setCreateOpen(false);
-      setJobName('');
-      onToastSuccess(t.toastJobCreated);
-      await loadJobs();
-      onQueueChanged();
+      experimentDraftStore.clearDraftIfRevisionMatches(submittedDraftRevision);
+      toastStore.push({
+        level: 'success',
+        title: selectedDsId
+          ? isZh
+            ? '批处理任务已入队（快照已锁定）'
+            : 'Batch job queued (snapshot locked)'
+          : isZh
+            ? '批处理任务已入队'
+            : 'Batch job queued',
+      });
+      await fetchQueue();
+      await onRefreshState(true);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to create job';
-      setFormError(msg);
-      onToastError(t.createJobModalTitle, msg);
+      setFormErr(
+        err instanceof ApiClientError
+          ? err.message
+          : isZh
+            ? '创建任务失败'
+            : 'Failed to create job'
+      );
     } finally {
       setSubmitting(false);
     }
   };
 
-  const handlePriorityShift = async (job: BatchJob, delta: number) => {
-    const nextPriority = Math.min(1000, Math.max(0, job.priority + delta));
-    try {
-      await api.updateJob(job.id, { priority: nextPriority });
-      await loadJobs();
-    } catch (err) {
-      onToastError(t.jobPriorityLabel, err instanceof Error ? err.message : undefined);
-    }
-  };
-
-  const handleCancelJob = async (jobId: string) => {
-    try {
-      await api.cancelJob(jobId);
-      await loadJobs();
-      onQueueChanged();
-    } catch (err) {
-      onToastError(t.jobCancelBtn, err instanceof Error ? err.message : undefined);
-    }
-  };
-
-  const handleRetryJob = async (jobId: string) => {
-    try {
-      await api.retryJob(jobId);
-      await loadJobs();
-      onQueueChanged();
-    } catch (err) {
-      onToastError(t.jobRetryBtn, err instanceof Error ? err.message : undefined);
-    }
-  };
-
-  const handleConfirmDeleteJob = async () => {
-    if (!pendingDeleteJob || deletingBusy) return;
-    const targetId = pendingDeleteJob.id;
-    setDeletingBusy(true);
-    try {
-      await api.deleteJob(targetId);
-      if (selectedLogJobId === targetId) {
-        setSelectedLogJobId(null);
-      }
-      setPendingDeleteJob(null);
-      onToastSuccess(t.toastJobDeleted);
-      await loadJobs();
-      onQueueChanged();
-    } catch (err) {
-      onToastError(t.jobDeleteBtn, err instanceof Error ? err.message : undefined);
-    } finally {
-      setDeletingBusy(false);
-    }
-  };
-
-  const pendingCount = jobs.filter(
-    (j) => j.status === 'QUEUED' || j.status === 'WAITING_GPU' || j.status === 'PAUSED'
-  ).length;
-  const runningCount = jobs.filter((j) => j.status === 'RUNNING').length;
-
-  const activeSession =
-    state.active_session && state.active_session.status.toUpperCase() !== 'STOPPED'
-      ? state.active_session
-      : null;
-
-  const preferredWorkerGpu = useMemo<AcceleratorId>(() => {
-    const firstPending = orderedJobs.find(
-      (j) => j.status === 'QUEUED' || j.status === 'WAITING_GPU'
+  const toggleModule = (mod: string) => {
+    setTargetModules((prev) =>
+      prev.includes(mod) ? (prev.length > 1 ? prev.filter((m) => m !== mod) : prev) : [...prev, mod]
     );
-    const pref = firstPending?.accelerator_pref?.toUpperCase();
-    const matched = CANONICAL_GPUS.find((g) => g.id === pref);
-    return matched ? matched.id : 'L4';
-  }, [orderedJobs]);
+  };
 
-  const jobTypeLabel = (jt: JobType) => {
-    switch (jt) {
-      case 'lora_finetune':
-        return t.jobTypeLora;
-      case 'comfy_batch':
-        return t.jobTypeComfy;
-      case 'hf_download':
-        return t.jobTypeHf;
-      default:
-        return t.jobTypePython;
+  const handleDownloadArtifact = async (job: BatchJob) => {
+    if (!job.artifact_id) return;
+    try {
+      await downloadArtifact(job.artifact_id, `${job.name.replace(/\s+/g, '_')}.tar.gz`);
+      toastStore.push({
+        level: 'success',
+        title: isZh ? '已开始离线下载产物（0 CU）' : 'Offline artifact download started (0 CU)',
+      });
+    } catch (err) {
+      toastStore.push({
+        level: 'error',
+        title: isZh ? '产物下载失败' : 'Artifact download failed',
+        detail: err instanceof ApiClientError ? err.message : undefined,
+      });
     }
   };
 
-  const payloadFieldLabel = (jt: JobType) => {
-    switch (jt) {
-      case 'lora_finetune':
-        return t.createJobLoraModelLabel;
-      case 'hf_download':
-        return t.createJobHfRepoLabel;
-      case 'custom_python':
-        return t.createJobPythonScriptLabel;
-      default:
-        return t.createJobComfyWorkflowLabel;
-    }
-  };
-
-  const statusBadgeClass = (st: string) => {
-    switch (st) {
-      case 'SUCCEEDED':
-        return 'badge-emerald';
-      case 'RUNNING':
-      case 'WAITING_GPU':
-        return 'badge-cyan';
-      case 'FAILED':
-        return 'badge-rose';
-      case 'PAUSED':
-      case 'QUEUED':
-        return 'badge-amber';
-      default:
-        return 'lab-elevated text-lab-secondary';
-    }
-  };
+  const hasWorkerGpu = Boolean(
+    overview.active_session &&
+      overview.active_session.status.toUpperCase() === 'RUNNING' &&
+      overview.active_session.allow_scheduler
+  );
 
   return (
-    <div className="space-y-6" data-testid="queue-view">
-      {/* Header + Create Button */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div>
-          <h1 className="text-xl sm:text-2xl font-bold text-lab-primary">{t.queueTitle}</h1>
-          <p className="text-xs sm:text-sm text-lab-secondary mt-1">{t.queueDesc}</p>
+    <div className="space-y-4">
+      {/* Staged ExperimentSpec Banner */}
+      {draft.spec &&
+        draft.compiled?.queue_eligible !== false &&
+        (draft.spec.task_type === 'lora_finetune' ||
+          draft.spec.task_type === 'comfy_batch' ||
+          draft.spec.task_type === 'full_finetune') && (
+        <div
+          data-testid="queue-staged-spec-banner"
+          className="lab-panel lab-rail-notice p-4 flex flex-wrap items-center justify-between gap-3"
+        >
+          <div className="space-y-0.5 text-xs">
+            <div className="font-semibold text-lab-primary">
+              {isZh ? '已从 0-CU 学院接收完整实验超参（未自动启动 GPU）' : 'Staged ExperimentSpec Ready (0 CU — No Auto-Start)'}
+            </div>
+            <div className="lab-mono text-lab-secondary">
+              {draft.spec.task_type === 'comfy_batch'
+                ? `${draft.spec.model_id} · ${(draft.spec.diffusion_model_family ?? 'sdxl').toUpperCase()} · ${draft.spec.diffusion_width ?? 1024}×${draft.spec.diffusion_height ?? 1024}${draft.spec.diffusion_frames && draft.spec.diffusion_frames > 1 ? `×${draft.spec.diffusion_frames}f` : ''} · ${draft.spec.diffusion_steps ?? 24}st · CFG ${draft.spec.diffusion_cfg ?? 7} · η=${draft.spec.diffusion_eta ?? 0} · seed=${draft.spec.diffusion_seed ?? 42}`
+                : `${draft.spec.model_id} · r=${draft.spec.lora_rank ?? '—'} · α=${draft.spec.lora_alpha ?? '—'} · ${draft.spec.rs_lora ? 'rsLoRA' : 'LoRA'} · ${draft.spec.quant ?? 'nf4'} · seq=${draft.spec.seq_len ?? 2048} · bs=${draft.spec.batch_size ?? 2}`}
+            </div>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={applyDraftToForm}
+              data-testid="queue-apply-draft-btn"
+              className="lab-btn lab-btn-primary lab-btn-sm"
+            >
+              {isZh ? '载入新建任务表单' : 'Prefill New Job'}
+            </button>
+            <button
+              type="button"
+              onClick={() => experimentDraftStore.clearDraft()}
+              className="lab-btn lab-btn-ghost lab-btn-sm"
+            >
+              {isZh ? '清除' : 'Dismiss'}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Header & Queue Controls */}
+      <div className="lab-panel p-4 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-2.5">
+          <ListOrdered className="w-4 h-4 text-lab-secondary" />
+          <div>
+            <h1 className="text-base font-semibold text-lab-primary">
+              {isZh ? '无人值守批处理队列' : 'Unattended Batch Queue'}
+            </h1>
+            <p className="text-xs text-lab-muted">
+              {isZh
+                ? 'SQLite WAL 持久化调度 · 入队锁定不可变数据集快照 · 完成后支持关卡离线下载产物'
+                : 'SQLite WAL persistent scheduler · Immutable dataset snapshots · Offline artifact downloads'}
+            </p>
+          </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 shrink-0">
-          <button
-            type="button"
-            onClick={handleTogglePause}
-            data-testid="queue-pause-toggle"
-            className="btn-surface min-h-11 px-3.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5"
-          >
-            {paused ? (
-              <Play className="w-4 h-4 text-accent-emerald" />
-            ) : (
-              <Pause className="w-4 h-4 text-accent-amber" />
-            )}
-            <span>{paused ? t.queueResumeBtn : t.queuePauseBtn}</span>
-          </button>
+        <div className="flex flex-wrap items-center gap-2">
+          {canManageQueue ? (
+            <>
+              <label className="inline-flex items-center gap-2 text-xs text-lab-secondary px-2">
+                <input
+                  type="checkbox"
+                  checked={autoStop}
+                  onChange={(e) => void handleControl('set_auto_stop', e.target.checked)}
+                  className="lab-checkbox"
+                />
+                <span>{isZh ? '排空自动停卡' : 'Auto-Stop on Drain'}</span>
+              </label>
+
+              <button
+                type="button"
+                onClick={() => void handleControl(paused ? 'resume' : 'pause')}
+                data-testid="queue-pause-toggle-btn"
+                className="lab-btn lab-btn-secondary lab-btn-sm"
+              >
+                {paused ? <Play className="w-3.5 h-3.5" /> : <Pause className="w-3.5 h-3.5" />}
+                <span>{paused ? (isZh ? '恢复调度' : 'Resume') : isZh ? '暂停调度' : 'Pause'}</span>
+              </button>
+            </>
+          ) : (
+            <span
+              data-testid="queue-readonly-status"
+              className={`lab-badge ${paused ? 'lab-badge-warn' : 'lab-badge-live'}`}
+            >
+              {paused
+                ? isZh
+                  ? '调度器已暂停'
+                  : 'Scheduler Paused'
+                : isZh
+                  ? '调度器就绪'
+                  : 'Scheduler Ready'}
+            </span>
+          )}
+
+          {!hasWorkerGpu && overview.user.capabilities?.use_compute === true && (
+            <button
+              type="button"
+              onClick={() => {
+                const pendingJob = jobs.find((j) => j.status.toUpperCase() === 'QUEUED' || j.status.toUpperCase() === 'WAITING_GPU');
+                const targetGpu = (pendingJob?.accelerator_pref || accPref || 'L4') as AcceleratorId;
+                onRequestStartWorkerGpu(targetGpu);
+              }}
+              className="lab-btn lab-btn-secondary lab-btn-sm"
+            >
+              {isZh ? '预览并启动调度 GPU' : 'Preview Worker GPU'}
+            </button>
+          )}
 
           <button
             type="button"
-            data-testid="new-job-btn"
             onClick={() => {
-              setFormError(null);
+              jobIdemKeyRef.current = generateIdempotencyKey('job');
+              setFormErr(null);
               setCreateOpen(true);
             }}
-            className="btn-primary-cyan min-h-11 px-4 rounded-lg text-xs sm:text-sm inline-flex items-center gap-1.5"
+            data-testid="queue-create-job-btn"
+            className="lab-btn lab-btn-primary lab-btn-sm"
           >
             <Plus className="w-4 h-4" />
-            <span>{t.queueCreateJobBtn}</span>
+            <span>{isZh ? '新建任务' : 'New Job'}</span>
           </button>
         </div>
       </div>
 
-      {/* Summary KPI Strip */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-        <div className="lab-surface rounded-xl p-4">
-          <div className="text-xs text-lab-secondary">{t.queueKpiPending}</div>
-          <div className="text-2xl font-bold font-mono tabular-nums text-lab-primary mt-1">
-            {jobsLoadError && jobs.length === 0 ? '—' : pendingCount}
-          </div>
-        </div>
-        <div className="lab-surface rounded-xl p-4">
-          <div className="text-xs text-lab-secondary">{t.queueKpiRunning}</div>
-          <div className="text-2xl font-bold font-mono tabular-nums text-accent-cyan mt-1">
-            {jobsLoadError && jobs.length === 0 ? '—' : runningCount}
-          </div>
-        </div>
-        <div className="lab-surface rounded-xl p-4">
-          <div className="text-xs text-lab-secondary">{t.queueKpiEstCu}</div>
-          <div className="text-2xl font-bold font-mono tabular-nums text-lab-primary mt-1">
-            {jobsLoadError && jobs.length === 0 ? '—' : formatCu(estimatedTotalCu)}{' '}
-            <span className="text-xs font-normal">CU</span>
-          </div>
-        </div>
-        <div className="lab-surface rounded-xl p-4">
-          <div className="text-xs text-lab-secondary">{t.queueKpiStatus}</div>
-          <div className="mt-1.5">
-            <span
-              className={`text-xs font-semibold px-2.5 py-1 rounded-full ${
-                paused ? 'badge-amber' : 'badge-emerald'
-              }`}
-            >
-              {paused ? t.queueStatusPaused : t.queueStatusActive}
-            </span>
-          </div>
-        </div>
-      </div>
-
-      {/* P1-22: Explicit Batch Worker GPU Status & Cost-Preview Worker Launch Action */}
-      {activeSession && !activeSession.allow_scheduler && (
-        <div
-          data-testid="queue-worker-protected-banner"
-          className="badge-amber rounded-xl p-4 flex items-start gap-3 text-xs leading-relaxed"
-        >
-          <AlertTriangle className="w-5 h-5 shrink-0 mt-0.5" />
-          <span>{t.queueWorkerProtectedNotice}</span>
-        </div>
-      )}
-
-      {!activeSession && onRequestStartWorkerGpu && (
-        <div
-          data-testid="queue-no-worker-banner"
-          className="lab-surface rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs"
-        >
-          <span className="text-lab-secondary leading-relaxed">{t.queueNoWorkerNotice}</span>
-          <button
-            type="button"
-            disabled={!canAllocateGpu}
-            onClick={() => onRequestStartWorkerGpu(preferredWorkerGpu)}
-            data-testid="queue-launch-worker-gpu-btn"
-            className="btn-surface min-h-11 px-3.5 rounded-lg text-xs font-semibold inline-flex items-center justify-center gap-1.5 shrink-0"
+      {overview.active_session &&
+        overview.active_session.status.toUpperCase() === 'RUNNING' &&
+        !overview.active_session.allow_scheduler && (
+          <div
+            data-testid="queue-allow-scheduler-hint"
+            className="lab-alert lab-alert-notice text-xs"
           >
-            <Play className="w-3.5 h-3.5 text-accent-cyan" />
-            <span>
-              {t.queueLaunchWorkerBtn} ({preferredWorkerGpu})
-            </span>
-          </button>
-        </div>
-      )}
-
-      {/* Prominent Auto-Stop GPU When Queue Drains Banner */}
-      <section
-        className="lab-surface rounded-xl p-4 sm:p-5 border-l-4 border-l-[#059669] flex flex-col sm:flex-row sm:items-center justify-between gap-4"
-        data-testid="auto-stop-drain-banner"
-      >
-        <div className="flex items-start gap-3 min-w-0">
-          <ShieldCheck className="w-6 h-6 text-accent-emerald shrink-0 mt-0.5" />
-          <div className="min-w-0">
-            <h2 className="text-sm sm:text-base font-bold text-lab-primary">
-              {t.autoStopDrainTitle}
-            </h2>
-            <p className="text-xs text-lab-secondary mt-0.5">{t.autoStopDrainDesc}</p>
+            {isZh
+              ? '当前运行中的 GPU 未开启「允许队列调度器消费」，排队任务不会占用此会话。'
+              : 'Active GPU runtime does not allow batch queue scheduling; queued jobs will not preempt this session.'}
           </div>
-        </div>
+        )}
 
-        <button
-          type="button"
-          role="switch"
-          aria-checked={autoStopOnDrain}
-          aria-label={t.autoStopDrainTitle}
-          data-testid="auto-stop-drain-toggle"
-          onClick={handleToggleAutoStop}
-          className={`min-h-11 min-w-14 px-2 rounded-full inline-flex items-center transition-colors self-start sm:self-center shrink-0 ${
-            autoStopOnDrain ? 'bg-[#34D399]/25 border border-[#059669]' : 'lab-elevated'
-          }`}
-        >
-          <span
-            className={`w-5 h-5 rounded-full transition-transform ${
-              autoStopOnDrain ? 'translate-x-5 bg-[#10B981]' : 'translate-x-0 bg-[#94A3B8]'
-            }`}
+      {/* Job List */}
+      <div className="lab-panel overflow-hidden">
+        {loading ? (
+          <div className="p-8 text-center text-xs text-lab-muted">
+            {isZh ? '正在同步批处理队列...' : 'Loading batch queue...'}
+          </div>
+        ) : loadErr ? (
+          <div className="p-6 flex items-center justify-between gap-3">
+            <span className="text-xs text-sig-danger">{loadErr}</span>
+            <button type="button" onClick={() => void fetchQueue()} className="lab-btn lab-btn-secondary lab-btn-sm">
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>{isZh ? '重试' : 'Retry'}</span>
+            </button>
+          </div>
+        ) : jobs.length === 0 ? (
+          <LabEmptyState
+            icon={<ListOrdered className="w-5 h-5" />}
+            title={isZh ? '当前队列为空' : 'Batch queue is empty'}
+            description={
+              isZh
+                ? '可从 0-CU 学院编译超参或点击「新建任务」添加。'
+                : 'Compile hyperparameters from 0-CU Studio or click New Job to enqueue.'
+            }
+            action={
+              onNavigate ? (
+                <button
+                  type="button"
+                  onClick={() => onNavigate('/learn')}
+                  className="lab-btn lab-btn-secondary lab-btn-sm"
+                >
+                  {isZh ? '前往 0-CU 学院编译超参' : 'Open 0-CU Studio'}
+                </button>
+              ) : undefined
+            }
           />
-        </button>
-      </section>
+        ) : (
+          <div className="divide-y" style={{ borderColor: 'var(--border-subtle)' }}>
+            {jobs.map((job) => {
+              const st = job.status.toUpperCase();
+              const meta = JOB_STATE_META[st] ?? { zh: `未知状态 (${st})`, en: `UNKNOWN (${st})`, badge: 'lab-badge-neutral' };
 
-      {/* Distinct Error / Loading / Empty / List states */}
-      {jobsLoadError && (
-        <div
-          role="alert"
-          className="badge-rose rounded-xl p-4 flex flex-wrap items-center justify-between gap-3 text-xs"
-        >
-          <div className="flex items-center gap-2 min-w-0">
-            <AlertTriangle className="w-4 h-4 shrink-0" />
-            <span className="break-anywhere">{t.queueLoadError}</span>
-          </div>
-          <button
-            type="button"
-            onClick={() => void loadJobs()}
-            className="btn-surface min-h-11 px-3 rounded-lg inline-flex items-center gap-1.5"
-          >
-            <RefreshCw className="w-3.5 h-3.5" />
-            <span>{t.refreshBtn}</span>
-          </button>
-        </div>
-      )}
-
-      {jobsLoading && orderedJobs.length === 0 ? (
-        <div className="lab-surface rounded-xl p-10 text-center text-xs text-lab-secondary">
-          {t.queueLoadingText}
-        </div>
-      ) : !jobsLoadError && orderedJobs.length === 0 ? (
-        <div className="lab-surface rounded-xl p-10 text-center space-y-3">
-          <div className="text-base font-bold text-lab-primary">{t.queueEmptyTitle}</div>
-          <p className="text-xs text-lab-secondary max-w-md mx-auto">{t.queueEmptyDesc}</p>
-          <button
-            type="button"
-            onClick={() => setCreateOpen(true)}
-            className="btn-primary-cyan min-h-11 px-4 rounded-lg text-xs inline-flex items-center gap-1.5"
-          >
-            <Plus className="w-4 h-4" />
-            <span>{t.queueCreateJobBtn}</span>
-          </button>
-        </div>
-      ) : (
-        <div className="space-y-3" data-testid="jobs-list">
-          {orderedJobs.map((job) => {
-            const isPendingEditable =
-              job.status === 'QUEUED' || job.status === 'WAITING_GPU' || job.status === 'PAUSED';
-            const canCancel = isPendingEditable || job.status === 'RUNNING';
-            const canRetry = job.status === 'FAILED' || job.status === 'CANCELLED';
-
-            return (
-              <article
-                key={job.id}
-                data-testid={`job-card-${job.id}`}
-                className="lab-surface rounded-xl p-4 space-y-3 min-w-0"
-              >
-                <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
-                  <div className="min-w-0 space-y-1">
+              return (
+                <div
+                  key={job.id}
+                  data-testid={`job-row-${job.id}`}
+                  className="p-4 flex flex-wrap items-center justify-between gap-3"
+                >
+                  <div className="space-y-1 min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-2">
-                      <h3 className="text-sm sm:text-base font-bold text-lab-primary break-anywhere">
+                      <span className={`lab-badge ${meta.badge}`} title={st}>{isZh ? meta.zh : meta.en}</span>
+                      <span className="text-sm font-semibold text-lab-primary truncate">
                         {job.name}
-                      </h3>
-                      <span
-                        className={`text-[11px] font-mono font-semibold px-2.5 py-0.5 rounded-full ${statusBadgeClass(
-                          job.status
-                        )}`}
-                      >
-                        {job.status}
                       </span>
-                      <span className="text-xs px-2 py-0.5 rounded lab-elevated text-lab-secondary">
-                        {jobTypeLabel(job.job_type)}
-                      </span>
-                      <span className="font-mono text-xs px-2 py-0.5 rounded lab-elevated text-accent-cyan">
-                        {job.accelerator_pref}
-                      </span>
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-3 text-xs font-mono tabular-nums text-lab-secondary">
-                      <span>
-                        {t.jobPriorityLabel}: <strong>{job.priority}</strong>
-                      </span>
-                      <span>
-                        CU: <strong>{formatCu(job.cu_used)}</strong> / {formatCu(job.estimated_cu)}
-                      </span>
-                      <span>
-                        {t.jobRetriesLabel}: {job.retries}/{job.max_retries}
-                      </span>
-                      {job.artifact_checksum && (
-                        <span
-                          title={job.artifact_checksum}
-                          className="inline-flex items-center gap-1 text-accent-emerald break-anywhere"
-                        >
-                          <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                          <span>
-                            {t.jobChecksumLabel}: {job.artifact_checksum.slice(0, 16)}...
-                          </span>
+                      <span className="lab-mono text-xs text-lab-muted">{job.accelerator_pref}</span>
+                      {job.progress_pct > 0 && st === 'RUNNING' && (
+                        <span className="lab-mono text-xs text-lab-secondary">{job.progress_pct}%</span>
+                      )}
+                      {job.retries > 0 && (
+                        <span className="lab-mono text-xs text-lab-muted">
+                          {isZh ? `重试 ${job.retries}/${job.max_retries}` : `Retry ${job.retries}/${job.max_retries}`}
                         </span>
                       )}
                     </div>
+                    <div className="flex flex-wrap items-center gap-3 text-xs text-lab-secondary tabular-nums">
+                      <span>{job.job_type}</span>
+                      <span>
+                        {formatCuDisplay(job.cu_used, 'ledger')} /{' '}
+                        {job.estimated_cu === null ? (isZh ? '待估算' : 'Est. —') : `${formatCuDisplay(job.estimated_cu, 'ledger')} CU`}
+                      </span>
+                      {job.dataset_snapshot_sha256 && (
+                        <span className="lab-mono text-lab-muted">
+                          sha256:{job.dataset_snapshot_sha256.slice(0, 10)}
+                        </span>
+                      )}
+                      {job.error && <span className="text-sig-danger">{job.error}</span>}
+                    </div>
                   </div>
 
-                  {/* Controls */}
-                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                    {isPendingEditable && (
-                      <>
-                        <button
-                          type="button"
-                          onClick={() => handlePriorityShift(job, 10)}
-                          aria-label={`${t.jobPriorityUp} (${job.name})`}
-                          className="btn-surface min-h-11 min-w-11 px-2.5 rounded-lg text-xs inline-flex items-center justify-center"
-                        >
-                          <ArrowUp className="w-4 h-4" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handlePriorityShift(job, -10)}
-                          aria-label={`${t.jobPriorityDown} (${job.name})`}
-                          className="btn-surface min-h-11 min-w-11 px-2.5 rounded-lg text-xs inline-flex items-center justify-center"
-                        >
-                          <ArrowDown className="w-4 h-4" />
-                        </button>
-                      </>
-                    )}
-
+                  <div className="flex flex-wrap items-center gap-1.5">
                     <button
                       type="button"
-                      onClick={() => setSelectedLogJobId(job.id)}
-                      className="btn-surface min-h-11 px-3 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5"
+                      onClick={() => onInspectJobLogs(job.id)}
+                      className="lab-btn lab-btn-ghost lab-btn-sm"
                     >
-                      <FileText className="w-3.5 h-3.5 text-accent-cyan" />
-                      <span>{t.jobViewLogsBtn}</span>
+                      <FileText className="w-3.5 h-3.5" />
+                      <span>{isZh ? '日志' : 'Logs'}</span>
                     </button>
 
-                    {canRetry && (
+                    {st === 'SUCCEEDED' && job.artifact_id && (
                       <button
                         type="button"
-                        onClick={() => handleRetryJob(job.id)}
-                        className="btn-surface min-h-11 px-3 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 text-accent-emerald"
+                        onClick={() => void handleDownloadArtifact(job)}
+                        data-testid={`job-download-${job.id}`}
+                        className="lab-btn lab-btn-secondary lab-btn-sm"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>{isZh ? '离线下载' : 'Download'}</span>
+                      </button>
+                    )}
+
+                    {(st === 'FAILED' || st === 'CANCELLED' || st === 'RETRYABLE') && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          try {
+                            await retryJob(job.id);
+                            await fetchQueue();
+                          } catch (err) {
+                            toastStore.push({
+                              level: 'error',
+                              title: isZh ? '重试任务失败' : 'Retry failed',
+                              detail: err instanceof ApiClientError ? err.message : undefined,
+                            });
+                          }
+                        }}
+                        className="lab-btn lab-btn-secondary lab-btn-sm"
                       >
                         <RotateCcw className="w-3.5 h-3.5" />
-                        <span>{t.jobRetryBtn}</span>
+                        <span>{isZh ? '重试' : 'Retry'}</span>
                       </button>
                     )}
 
-                    {canCancel && (
+                    {(st === 'QUEUED' ||
+                      st === 'WAITING_GPU' ||
+                      st === 'RUNNING' ||
+                      st === 'PAUSED' ||
+                      st === 'BLOCKED_QUOTA' ||
+                      st === 'RETRYABLE') && (
                       <button
                         type="button"
-                        onClick={() => handleCancelJob(job.id)}
-                        className="btn-surface min-h-11 px-3 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 text-accent-amber"
+                        onClick={async () => {
+                          try {
+                            await cancelJob(job.id);
+                            await fetchQueue();
+                          } catch (err) {
+                            toastStore.push({
+                              level: 'error',
+                              title: isZh ? '取消任务失败' : 'Cancel failed',
+                              detail: err instanceof ApiClientError ? err.message : undefined,
+                            });
+                          }
+                        }}
+                        className="lab-btn lab-btn-ghost lab-btn-sm"
                       >
                         <XCircle className="w-3.5 h-3.5" />
-                        <span>{t.jobCancelBtn}</span>
+                        <span>{isZh ? '取消' : 'Cancel'}</span>
                       </button>
                     )}
 
                     <button
                       type="button"
-                      onClick={() => setPendingDeleteJob(job)}
-                      aria-label={`${t.jobDeleteBtn} ${job.name}`}
-                      className="btn-surface min-h-11 min-w-11 px-2.5 rounded-lg text-xs inline-flex items-center justify-center text-accent-rose"
+                      onClick={() => setDeleteTarget(job)}
+                      aria-label={isZh ? '删除任务' : 'Delete job'}
+                      className="lab-btn lab-btn-ghost lab-btn-sm text-sig-danger"
                     >
-                      <Trash2 className="w-4 h-4" />
+                      <Trash2 className="w-3.5 h-3.5" />
                     </button>
                   </div>
                 </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
 
-                {/* Progress Bar */}
-                <div className="space-y-1">
-                  <div className="h-2 w-full rounded-full lab-elevated overflow-hidden">
-                    <div
-                      className="h-full transition-all"
-                      style={{
-                        width: `${job.progress_pct}%`,
-                        backgroundColor:
-                          job.status === 'FAILED'
-                            ? 'var(--chart-rose)'
-                            : job.status === 'SUCCEEDED'
-                              ? 'var(--chart-emerald)'
-                              : 'var(--chart-cyan)',
-                      }}
-                    />
-                  </div>
-                  {job.error && (
-                    <div className="text-xs text-accent-rose font-mono break-anywhere">
-                      {job.error}
-                    </div>
-                  )}
-                </div>
-              </article>
-            );
-          })}
-        </div>
-      )}
-
-      {/* Create Batch Job Modal */}
+      {/* Create Batch Job Modal (Full Hyperparameters) */}
       <Modal
         open={createOpen}
-        onClose={() => {
-          if (!submitting) setCreateOpen(false);
-        }}
-        title={t.createJobModalTitle}
-        closeLabel={t.closeDialogLabel}
+        onClose={() => !submitting && setCreateOpen(false)}
+        title={isZh ? '新建批处理任务（全超参透传）' : 'Create Batch Job (Full Hyperparams)'}
+        maxWidthClass="max-w-xl"
         testId="create-job-modal"
-      >
-        <form onSubmit={handleCreateJob} className="space-y-4 text-xs" noValidate>
-          <div className="space-y-1">
-            <label htmlFor="new-job-name" className="block font-semibold text-lab-secondary">
-              {t.createJobNameLabel}
-            </label>
-            <input
-              id="new-job-name"
-              type="text"
-              data-autofocus="true"
-              required
-              value={jobName}
-              onChange={(e) => setJobName(e.target.value)}
-              placeholder={t.createJobNamePlaceholder}
-              className="w-full min-h-11 px-3.5 rounded-lg lab-elevated text-sm text-lab-primary placeholder:text-lab-muted"
-            />
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div className="space-y-1">
-              <label htmlFor="new-job-type" className="block font-semibold text-lab-secondary">
-                {t.createJobTypeLabel}
-              </label>
-              <select
-                id="new-job-type"
-                value={jobType}
-                onChange={(e) => {
-                  const jt = e.target.value as JobType;
-                  setJobType(jt);
-                  setParamText(DEFAULT_TARGET_BY_TYPE[jt]);
-                  setFormError(null);
-                  if (jt === 'lora_finetune') setEstCu(1.6);
-                  else if (jt === 'comfy_batch') setEstCu(2.2);
-                  else if (jt === 'hf_download') setEstCu(0.4);
-                  else setEstCu(1.0);
-                }}
-                className="w-full min-h-11 px-3 rounded-lg lab-elevated text-xs text-lab-primary"
-              >
-                <option value="lora_finetune">{t.jobTypeLora}</option>
-                <option value="comfy_batch">{t.jobTypeComfy}</option>
-                <option value="hf_download">{t.jobTypeHf}</option>
-                <option value="custom_python">{t.jobTypePython}</option>
-              </select>
-            </div>
-
-            <div className="space-y-1">
-              <label htmlFor="new-job-gpu" className="block font-semibold text-lab-secondary">
-                {t.createJobGpuLabel}
-              </label>
-              <select
-                id="new-job-gpu"
-                value={accelPref}
-                onChange={(e) => setAccelPref(e.target.value as AcceleratorId)}
-                className="w-full min-h-11 px-3 rounded-lg lab-elevated font-mono text-xs text-lab-primary"
-              >
-                {CANONICAL_GPUS.map((g) => (
-                  <option key={g.id} value={g.id}>
-                    {g.id} ({g.vram_gb} GB · {formatCu(g.rate_per_hour)} CU/hr)
-                  </option>
-                ))}
-              </select>
-            </div>
-          </div>
-
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between gap-2">
-              <label htmlFor="new-job-dataset" className="block font-semibold text-lab-secondary">
-                {t.createJobDatasetLabel}
-              </label>
-              {datasetsLoading && (
-                <span className="text-[11px] font-mono text-lab-muted">
-                  {t.queueDatasetLoading}
-                </span>
-              )}
-            </div>
-            <select
-              id="new-job-dataset"
-              value={datasetId}
-              disabled={datasetsLoading && datasets.length === 0}
-              onChange={(e) => setDatasetId(e.target.value)}
-              className="w-full min-h-11 px-3 rounded-lg lab-elevated text-xs text-lab-primary"
-            >
-              <option value="">{t.createJobNoDataset}</option>
-              {datasets.map((ds) => (
-                <option key={ds.id} value={ds.id}>
-                  {ds.name} ({ds.format} · {ds.valid_rows})
-                </option>
-              ))}
-            </select>
-            {datasetsError && (
-              <div
-                role="alert"
-                data-testid="queue-datasets-error"
-                className="badge-rose rounded-lg px-3 py-2 text-xs flex items-center justify-between gap-2"
-              >
-                <span className="break-anywhere">
-                  {t.queueDatasetLoadErr}: {datasetsError}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => void loadDatasets()}
-                  data-testid="retry-queue-datasets-btn"
-                  className="btn-surface min-h-11 px-3 rounded-lg text-xs font-semibold shrink-0"
-                >
-                  {t.queueDatasetRetryBtn}
-                </button>
-              </div>
-            )}
-          </div>
-
-          <div className="grid grid-cols-2 gap-3">
-            <div className="space-y-1">
-              <label htmlFor="new-job-retries" className="block font-semibold text-lab-secondary">
-                {t.createJobMaxRetries}
-              </label>
-              <input
-                id="new-job-retries"
-                type="number"
-                min={0}
-                max={5}
-                value={maxRetries}
-                onChange={(e) => setMaxRetries(Number(e.target.value))}
-                className="w-full min-h-11 px-3 rounded-lg lab-elevated font-mono text-xs text-lab-primary"
-              />
-            </div>
-
-            <div className="space-y-1">
-              <label htmlFor="new-job-est-cu" className="block font-semibold text-lab-secondary">
-                {t.createJobEstCu}
-              </label>
-              <input
-                id="new-job-est-cu"
-                type="number"
-                min={0.1}
-                step={0.1}
-                value={estCu}
-                onChange={(e) => setEstCu(Number(e.target.value))}
-                className="w-full min-h-11 px-3 rounded-lg lab-elevated font-mono text-xs text-lab-primary"
-              />
-            </div>
-          </div>
-
-          <div className="space-y-1">
-            <label htmlFor="new-job-param" className="block font-semibold text-lab-secondary">
-              {payloadFieldLabel(jobType)}
-            </label>
-            {jobType === 'comfy_batch' || jobType === 'custom_python' ? (
-              <textarea
-                id="new-job-param"
-                rows={3}
-                required
-                value={paramText}
-                onChange={(e) => {
-                  setParamText(e.target.value);
-                  if (formError) setFormError(null);
-                }}
-                className="w-full p-3 rounded-lg lab-elevated font-mono text-xs text-lab-primary resize-y"
-              />
-            ) : (
-              <input
-                id="new-job-param"
-                type="text"
-                required
-                value={paramText}
-                onChange={(e) => {
-                  setParamText(e.target.value);
-                  if (formError) setFormError(null);
-                }}
-                className="w-full min-h-11 px-3.5 rounded-lg lab-elevated font-mono text-xs text-lab-primary"
-              />
-            )}
-          </div>
-
-          {formError && (
-            <div role="alert" className="badge-rose rounded-lg px-3.5 py-2.5 text-xs font-medium">
-              {formError}
-            </div>
-          )}
-
-          <div className="pt-2 flex items-center justify-end gap-2.5">
-            <button
-              type="button"
-              disabled={submitting}
-              onClick={() => setCreateOpen(false)}
-              className="btn-surface min-h-11 px-4 rounded-lg text-xs font-semibold"
-            >
-              {t.modalGenericCancelBtn}
-            </button>
-            <button
-              type="submit"
-              disabled={submitting}
-              data-testid="submit-create-job"
-              className="btn-primary-cyan min-h-11 px-4 rounded-lg text-xs"
-            >
-              {t.createJobSubmitBtn}
-            </button>
-          </div>
-        </form>
-      </Modal>
-
-      {/* Cancel-First Delete Job Confirmation Modal */}
-      <Modal
-        open={pendingDeleteJob !== null}
-        onClose={() => {
-          if (!deletingBusy) setPendingDeleteJob(null);
-        }}
-        title={t.deleteJobConfirmTitle}
-        subtitle={pendingDeleteJob?.name}
-        closeLabel={t.closeDialogLabel}
-        testId="delete-job-confirm-modal"
         footer={
           <>
             <button
               type="button"
-              data-autofocus="true"
-              disabled={deletingBusy}
-              onClick={() => setPendingDeleteJob(null)}
-              className="btn-surface min-h-11 px-4 rounded-lg text-xs font-semibold"
+              data-cancel-focus="true"
+              onClick={() => setCreateOpen(false)}
+              disabled={submitting}
+              className="lab-btn lab-btn-secondary"
             >
-              {t.modalGenericCancelBtn}
+              {isZh ? '取消' : 'Cancel'}
             </button>
             <button
-              type="button"
-              disabled={deletingBusy}
-              onClick={handleConfirmDeleteJob}
-              data-testid="confirm-delete-job-btn"
-              className="btn-danger-rose min-h-11 px-4 rounded-lg text-xs"
+              type="submit"
+              form="create-job-form"
+              disabled={submitting}
+              data-testid="create-job-submit"
+              className="lab-btn lab-btn-primary"
             >
-              {t.deleteConfirmActionBtn}
+              {submitting ? (isZh ? '正在入队...' : 'Enqueueing...') : isZh ? '加入队列 (0 CU)' : 'Enqueue Job (0 CU)'}
             </button>
           </>
         }
       >
-        <p className="text-xs sm:text-sm text-lab-secondary leading-relaxed">
-          {t.deleteJobConfirmDesc}
-        </p>
+        <form id="create-job-form" onSubmit={handleCreateJob} className="space-y-3 text-xs">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <label className="space-y-1">
+              <span className="text-lab-secondary">{isZh ? '任务名称' : 'Job Name'}</span>
+              <input
+                type="text"
+                value={jobName}
+                onChange={(e) => setJobName(e.target.value)}
+                placeholder="qwen2.5-7b-qlora"
+                className="lab-input"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="text-lab-secondary">{isZh ? '任务类型' : 'Job Type'}</span>
+              <select
+                value={jobType}
+                onChange={(e) => setJobType(e.target.value as JobType)}
+                className="lab-select"
+              >
+                <option value="lora_finetune">LoRA / QLoRA Fine-Tune</option>
+                <option value="comfy_batch">ComfyUI Batch</option>
+                <option value="hf_download">HuggingFace Prefetch</option>
+                <option value="custom_python">Custom Python</option>
+              </select>
+            </label>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <label className="space-y-1">
+              <span className="text-lab-secondary">{isZh ? '偏好显卡' : 'Preferred GPU'}</span>
+              <select
+                value={accPref}
+                onChange={(e) => setAccPref(e.target.value as AcceleratorId)}
+                className="lab-select"
+              >
+                {overview.accelerators.map((g) => (
+                  <option key={g.id} value={g.id}>
+                    {g.id} ({g.usable_vram_gib ?? g.vram_gb} GiB)
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label className="space-y-1">
+              <span className="text-lab-secondary">{isZh ? '预估 CU（留空待估算）' : 'Est. CU (blank = TBD)'}</span>
+              <input
+                type="number"
+                min={0}
+                step={0.01}
+                placeholder={isZh ? '待估算' : 'TBD'}
+                value={estCu === null ? '' : estCu}
+                onChange={(e) => {
+                  const v = e.target.value.trim();
+                  setEstCu(v === '' ? null : Number(v));
+                }}
+                className="lab-input tabular-nums"
+              />
+            </label>
+
+            <label className="space-y-1">
+              <span className="text-lab-secondary">{isZh ? '绑定数据集快照' : 'Dataset Snapshot'}</span>
+              <select
+                value={selectedDsId}
+                onChange={(e) => setSelectedDsId(e.target.value)}
+                className="lab-select"
+              >
+                <option value="">{isZh ? '不绑定' : 'None'}</option>
+                {datasets.map((ds) => (
+                  <option key={ds.id} value={ds.id}>
+                    {ds.name} ({ds.row_count} rows)
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+
+          {jobType === 'lora_finetune' && (
+            <div className="lab-elevated p-3 space-y-3">
+              <label className="block space-y-1">
+                <span className="text-lab-secondary">{isZh ? '基座模型 ID' : 'Base Model ID'}</span>
+                <input
+                  type="text"
+                  value={modelId}
+                  onChange={(e) => setModelId(e.target.value)}
+                  className="lab-input lab-mono"
+                />
+              </label>
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                <label className="space-y-1">
+                  <span className="text-lab-secondary">Rank (r)</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={512}
+                    value={loraRank}
+                    onChange={(e) => setLoraRank(Number(e.target.value))}
+                    className="lab-input tabular-nums"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="text-lab-secondary">Alpha (α)</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={1024}
+                    value={loraAlpha}
+                    onChange={(e) => setLoraAlpha(Number(e.target.value))}
+                    className="lab-input tabular-nums"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="text-lab-secondary">SeqLen</span>
+                  <input
+                    type="number"
+                    min={128}
+                    max={65536}
+                    step={128}
+                    value={seqLen}
+                    onChange={(e) => setSeqLen(Number(e.target.value))}
+                    className="lab-input tabular-nums"
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="text-lab-secondary">Batch Size</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={128}
+                    value={batchSize}
+                    onChange={(e) => setBatchSize(Number(e.target.value))}
+                    className="lab-input tabular-nums"
+                  />
+                </label>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-center">
+                <label className="space-y-1">
+                  <span className="text-lab-secondary">{isZh ? '量化精度' : 'Quantization'}</span>
+                  <select
+                    value={quant}
+                    onChange={(e) => setQuant(e.target.value as QuantMethod)}
+                    className="lab-select"
+                  >
+                    <option value="nf4">NF4 (QLoRA)</option>
+                    <option value="int8">INT8</option>
+                    <option value="bf16">BF16</option>
+                    <option value="fp16">FP16</option>
+                    <option value="fp32">FP32</option>
+                  </select>
+                </label>
+                <label className="flex items-center gap-2 pt-4 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={rsLora}
+                    onChange={(e) => setRsLora(e.target.checked)}
+                    className="lab-checkbox"
+                  />
+                  <span>{isZh ? '启用 rsLoRA (α / √r)' : 'Enable rsLoRA (α / √r)'}</span>
+                </label>
+              </div>
+
+              <div className="space-y-1">
+                <span className="text-lab-secondary">
+                  {isZh ? '注入目标投影层 (target_modules)' : 'Target Modules'}
+                </span>
+                <div className="flex flex-wrap gap-1.5">
+                  {ALL_MODULES.map((mod) => {
+                    const active = targetModules.includes(mod);
+                    return (
+                      <button
+                        key={mod}
+                        type="button"
+                        onClick={() => toggleModule(mod)}
+                        className={`lab-badge lab-mono cursor-pointer ${
+                          active ? 'lab-badge-notice' : 'lab-badge-neutral'
+                        }`}
+                      >
+                        {mod}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {jobType === 'comfy_batch' && (
+            <label className="block space-y-1">
+              <span className="text-lab-secondary">ComfyUI Workflow JSON / Path</span>
+              <textarea
+                rows={4}
+                value={comfyWorkflow}
+                onChange={(e) => setComfyWorkflow(e.target.value)}
+                className="lab-textarea lab-mono"
+              />
+            </label>
+          )}
+
+          {jobType === 'hf_download' && (
+            <label className="block space-y-1">
+              <span className="text-lab-secondary">HuggingFace Repo ID</span>
+              <input
+                type="text"
+                value={repoId}
+                onChange={(e) => setRepoId(e.target.value)}
+                placeholder="Qwen/Qwen2.5-7B-Instruct"
+                className="lab-input lab-mono"
+              />
+            </label>
+          )}
+
+          {jobType === 'custom_python' && (
+            <label className="block space-y-1">
+              <span className="text-lab-secondary">Python Script</span>
+              <textarea
+                rows={4}
+                value={customScript}
+                onChange={(e) => setCustomScript(e.target.value)}
+                className="lab-textarea lab-mono"
+              />
+            </label>
+          )}
+
+          {formErr && (
+            <div role="alert" className="lab-alert lab-alert-danger">
+              {formErr}
+            </div>
+          )}
+        </form>
       </Modal>
 
-      {/* Live-Updating Job Logs Viewer Modal */}
+      {/* Delete Job Confirmation Modal */}
       <Modal
-        open={selectedLogJob !== null}
-        onClose={() => setSelectedLogJobId(null)}
-        title={selectedLogJob ? `${selectedLogJob.name} · ${t.jobViewLogsBtn}` : t.jobViewLogsBtn}
-        subtitle={
-          selectedLogJob?.artifact_checksum
-            ? `SHA-256: ${selectedLogJob.artifact_checksum}`
-            : undefined
+        open={Boolean(deleteTarget)}
+        onClose={() => setDeleteTarget(null)}
+        title={isZh ? '确认删除批处理任务' : 'Confirm Job Deletion'}
+        footer={
+          <>
+            <button
+              type="button"
+              data-cancel-focus="true"
+              onClick={() => setDeleteTarget(null)}
+              className="lab-btn lab-btn-secondary"
+            >
+              {isZh ? '取消' : 'Cancel'}
+            </button>
+            <button
+              type="button"
+              onClick={async () => {
+                if (!deleteTarget) return;
+                await deleteJob(deleteTarget.id);
+                setDeleteTarget(null);
+                await fetchQueue();
+              }}
+              className="lab-btn lab-btn-danger"
+            >
+              {isZh ? '确认删除' : 'Delete'}
+            </button>
+          </>
         }
-        closeLabel={t.closeDialogLabel}
-        maxWidthClass="max-w-2xl"
-        testId="job-logs-modal"
       >
-        <pre className="lab-canvas rounded-xl p-4 font-mono text-xs text-lab-primary overflow-x-auto whitespace-pre-wrap break-anywhere max-h-96">
-          {selectedLogJob?.log_text ||
-            selectedLogJob?.error ||
-            `[${selectedLogJob?.status ?? 'QUEUED'}] ...`}
-        </pre>
+        <p className="text-xs text-lab-secondary">
+          {deleteTarget
+            ? isZh
+              ? `确定删除任务「${deleteTarget.name}」吗？该操作不可撤销。`
+              : `Permanently delete job "${deleteTarget.name}"? This cannot be undone.`
+            : ''}
+        </p>
       </Modal>
     </div>
   );
 };
+
+export default QueueView;

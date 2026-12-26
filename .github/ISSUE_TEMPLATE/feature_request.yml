@@ -1,0 +1,37 @@
+name: Feature Request
+description: Propose an improvement, new 0-CU lab, or workflow enhancement for colab_easy2use.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement
+      description: What workflow, safety guarantee, or learning gap does this proposal solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Design
+      description: Describe the proposed API, UI, CLI, or 0-CU simulator behavior.
+    validations:
+      required: true
+  - type: dropdown
+    id: cu_impact
+    attributes:
+      label: Compute Unit (CU) Safety Impact
+      options:
+        - 0-CU only (purely local simulation, UI, or docs)
+        - Touches quoting, admission, watchdog, or stop lifecycle
+        - Touches auth, proxy, or backup/restore boundaries
+    validations:
+      required: true
+  - type: checkboxes
+    id: invariants
+    attributes:
+      label: Repository Invariant Checklist
+      options:
+        - label: Compatible with zero external CDN dependencies
+        - label: Compatible with deterministic `COLAB_MOCK_MODE=1` testing (0 real CU)
+        - label: Keeps private/organization-specific auth outside the public repository

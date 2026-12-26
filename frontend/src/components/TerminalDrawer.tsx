@@ -1,29 +1,40 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
-import {
-  ChevronDown,
-  ChevronUp,
-  Copy,
-  Download,
-  Pause,
-  Play,
-  Search,
-  Terminal,
-} from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Copy, Download, Pause, Play, Search, Terminal, X } from 'lucide-react';
 import { triggerBlobDownload } from '../api';
-import type { TranslationDict } from '../i18n';
-import type { EventLogItem } from '../types';
+import { getJobLogs } from '../api/datasets';
+import type { SseConnectionState } from '../stores/contracts';
+import type { EventLogItem, Lang } from '../types';
 
 interface TerminalDrawerProps {
   open: boolean;
-  onToggle: () => void;
+  onClose: () => void;
   events: EventLogItem[];
-  sseConnected: boolean;
-  t: TranslationDict;
+  sseStatus: SseConnectionState;
+  lang: Lang;
+  activeJobId?: string | null;
   onCopiedToast: () => void;
   onCopyFailedToast: () => void;
 }
 
 type LevelFilter = 'all' | 'info' | 'success' | 'warn' | 'error';
+
+const ROW_HEIGHT = 28;
+const OVERSCAN = 8;
+
+/**
+ * Lightweight native virtual list (~35 lines) capping rendered log DOM nodes at <= 60.
+ */
+function useVirtualList(totalCount: number, containerHeight: number, scrollTop: number) {
+  const visibleCount = Math.max(1, Math.ceil(containerHeight / ROW_HEIGHT));
+  const start = Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN);
+  const end = Math.min(totalCount, start + visibleCount + OVERSCAN * 2);
+  return {
+    start,
+    end,
+    totalHeight: totalCount * ROW_HEIGHT,
+    offsetY: start * ROW_HEIGHT,
+  };
+}
 
 function formatEventTime(ts: string | number): string {
   try {
@@ -37,19 +48,76 @@ function formatEventTime(ts: string | number): string {
 
 export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
   open,
-  onToggle,
+  onClose,
   events,
-  sseConnected,
-  t,
+  sseStatus,
+  lang,
+  activeJobId = null,
   onCopiedToast,
   onCopyFailedToast,
 }) => {
+  const isZh = lang === 'zh';
   const [query, setQuery] = useState('');
   const [levelFilter, setLevelFilter] = useState<LevelFilter>('all');
   const [paused, setPaused] = useState(false);
+  const [scrollTop, setScrollTop] = useState(0);
+  const [viewportH, setViewportH] = useState(260);
+  const [jobLogLines, setJobLogLines] = useState<string[]>([]);
+  const [mode, setMode] = useState<'events' | 'job'>(activeJobId ? 'job' : 'events');
+  const jobCursorRef = useRef(0);
+  const inflightRef = useRef(false);
   const scrollRef = useRef<HTMLDivElement | null>(null);
 
-  const filtered = useMemo(() => {
+  useEffect(() => {
+    if (activeJobId) setMode('job');
+  }, [activeJobId]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [open, onClose]);
+
+  useEffect(() => {
+    if (!open || mode !== 'job' || !activeJobId) return;
+    let cancelled = false;
+    jobCursorRef.current = 0;
+    inflightRef.current = false;
+    setJobLogLines([]);
+
+    const pollLogs = async () => {
+      if (inflightRef.current) return;
+      inflightRef.current = true;
+      try {
+        const res = await getJobLogs(activeJobId, jobCursorRef.current);
+        if (cancelled) return;
+        if (res.content) {
+          const incoming = res.content.split(/\r?\n/).filter(Boolean);
+          setJobLogLines((prev) => [...prev, ...incoming].slice(-2000));
+        }
+        jobCursorRef.current = res.cursor;
+      } catch {
+        // ignore transient tail errors
+      } finally {
+        inflightRef.current = false;
+      }
+    };
+
+    void pollLogs();
+    const timer = window.setInterval(() => void pollLogs(), 2500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [open, mode, activeJobId]);
+
+  const filteredEvents = useMemo(() => {
     const q = query.trim().toLowerCase();
     return events.filter((ev) => {
       if (levelFilter !== 'all' && ev.level !== levelFilter) return false;
@@ -62,243 +130,221 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
     });
   }, [events, levelFilter, query]);
 
-  const tailEvent = filtered.length > 0 ? filtered[filtered.length - 1] : null;
-  const tailIdentity = tailEvent
-    ? `${tailEvent.id}-${tailEvent.created_at}-${tailEvent.message}`
-    : 'empty';
+  const rows = useMemo(() => {
+    if (mode === 'job') {
+      const q = query.trim().toLowerCase();
+      return jobLogLines
+        .filter((line) => !q || line.toLowerCase().includes(q))
+        .map((line, i) => ({
+          key: `job-${i}`,
+          level: 'info' as const,
+          text: line,
+        }));
+    }
+    return filteredEvents.map((ev) => ({
+      key: `ev-${ev.id}`,
+      level: ev.level,
+      text: `[${formatEventTime(ev.created_at)}] [${ev.level.toUpperCase()}] [${ev.type}${
+        ev.entity_id ? `:${ev.entity_id}` : ''
+      }] ${ev.message}`,
+    }));
+  }, [mode, jobLogLines, filteredEvents, query]);
+
+  const virt = useVirtualList(rows.length, viewportH, scrollTop);
+  const visibleSlice = rows.slice(virt.start, virt.end);
 
   useEffect(() => {
     if (!open || paused) return;
-    const container = scrollRef.current;
-    if (container) {
-      container.scrollTop = container.scrollHeight;
+    const el = scrollRef.current;
+    if (el) {
+      el.scrollTop = el.scrollHeight;
+      setScrollTop(el.scrollTop);
     }
-  }, [tailIdentity, open, paused]);
+  }, [rows.length, open, paused]);
 
-  const latestEvent = events.length > 0 ? events[events.length - 1] : null;
+  const handleScroll = useCallback((e: React.UIEvent<HTMLDivElement>) => {
+    const target = e.currentTarget;
+    setScrollTop(target.scrollTop);
+    setViewportH(target.clientHeight || 260);
+  }, []);
 
-  const serializeLogs = () =>
-    filtered
-      .map(
-        (ev) =>
-          `[${formatEventTime(ev.created_at)}] [${ev.level.toUpperCase()}] [${ev.type}${
-            ev.entity_id ? `:${ev.entity_id}` : ''
-          }] ${ev.message}`
-      )
-      .join('\n');
+  if (!open) return null;
+
+  const serialize = () => rows.map((r) => r.text).join('\n');
 
   const handleCopy = async () => {
-    const text = serializeLogs();
     try {
-      if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(text);
-        onCopiedToast();
-        return;
-      }
-      const ta = document.createElement('textarea');
-      ta.value = text;
-      document.body.appendChild(ta);
-      ta.select();
-      const copied = document.execCommand('copy');
-      document.body.removeChild(ta);
-      if (copied) {
-        onCopiedToast();
-      } else {
-        onCopyFailedToast();
-      }
+      await navigator.clipboard.writeText(serialize());
+      onCopiedToast();
     } catch {
       onCopyFailedToast();
     }
   };
 
   const handleDownload = () => {
-    const blob = new Blob([serializeLogs() || 'No events recorded.\n'], {
-      type: 'text/plain;charset=utf-8',
-    });
-    triggerBlobDownload(blob, `colab_easy2use_events_${Date.now()}.log`);
+    const blob = new Blob([serialize()], { type: 'text/plain;charset=utf-8' });
+    triggerBlobDownload(blob, `colab-easy2use-${mode}-logs.log`);
   };
 
-  const levelLabels: Record<LevelFilter, string> = {
-    all: t.termFilterAll,
-    info: t.termFilterInfo,
-    success: t.termFilterSuccess,
-    warn: t.termFilterWarn,
-    error: t.termFilterError,
-  };
+  const sseDotClass =
+    sseStatus === 'live'
+      ? 'lab-dot-live'
+      : sseStatus === 'suspect' || sseStatus === 'reconnecting'
+        ? 'lab-dot-warn'
+        : 'lab-dot-notice';
 
   return (
     <section
-      aria-label={t.termTitle}
+      aria-label={isZh ? '实时日志抽屉' : 'Live Log Drawer'}
       data-testid="terminal-drawer"
-      className="fixed left-0 right-0 bottom-16 lg:bottom-0 z-30 border-t lab-surface transition-all"
+      style={{
+        zIndex: 'var(--z-drawer, 40)',
+        backgroundColor: 'var(--bg-surface)',
+        borderTop: '1px solid var(--border-default)',
+        bottom: 'var(--shell-bottom, 0px)',
+        height: 'min(320px, calc(var(--vv-h, 100dvh) - var(--header-h, 52px) - var(--shell-bottom, 0px)))',
+        maxHeight: 'calc(var(--vv-h, 100dvh) - var(--header-h, 52px) - var(--shell-bottom, 0px))',
+      }}
+      className="fixed inset-x-0 flex flex-col"
     >
-      {/* Collapsed / Header Strip */}
-      <div className="flex items-center justify-between gap-2 px-3 sm:px-4 min-h-11">
-        <button
-          type="button"
-          onClick={onToggle}
-          aria-expanded={open}
-          aria-label={open ? t.termCollapse : t.termExpand}
-          data-testid="terminal-drawer-toggle"
-          className="min-h-11 flex-1 min-w-0 flex items-center gap-2.5 text-left"
-        >
-          <Terminal className="w-4 h-4 text-accent-cyan shrink-0" />
-          <span className="text-xs font-semibold text-lab-primary shrink-0">{t.termTitle}</span>
-          <span
-            className={`inline-flex items-center gap-1.5 text-[11px] px-2 py-0.5 rounded-full shrink-0 ${
-              sseConnected ? 'badge-emerald' : 'badge-amber'
-            }`}
-          >
-            <span
-              className={`w-1.5 h-1.5 rounded-full ${
-                sseConnected ? 'bg-[#34D399]' : 'bg-[#FBBF24]'
-              }`}
-            />
-            <span className="hidden sm:inline">
-              {sseConnected ? t.termSseLive : t.termSseFallback}
-            </span>
+      <div
+        className="flex flex-wrap items-center justify-between gap-2 px-3 py-2"
+        style={{ borderBottom: '1px solid var(--border-subtle)' }}
+      >
+        <div className="flex items-center gap-2 text-xs font-medium">
+          <Terminal className="w-4 h-4 text-lab-secondary" />
+          <span className="text-lab-primary">{isZh ? '事件流与日志' : 'Events & Logs'}</span>
+          <span className="lab-badge lab-badge-neutral">
+            <span className={`lab-dot ${sseDotClass}`} />
+            <span>{sseStatus}</span>
           </span>
-          <span className="font-mono tabular-nums text-[11px] px-1.5 py-0.5 rounded lab-elevated text-lab-secondary shrink-0">
-            {events.length}
-          </span>
-          {!open && latestEvent && (
-            <span className="hidden md:inline text-xs font-mono text-lab-secondary truncate min-w-0">
-              [{formatEventTime(latestEvent.created_at)}] {latestEvent.message}
-            </span>
+          {activeJobId && (
+            <div className="inline-flex rounded-md overflow-hidden border border-border-default">
+              <button
+                type="button"
+                onClick={() => setMode('events')}
+                className="px-2 py-1 text-xs"
+                style={{
+                  backgroundColor: mode === 'events' ? 'var(--bg-elevated)' : 'transparent',
+                }}
+              >
+                SSE
+              </button>
+              <button
+                type="button"
+                onClick={() => setMode('job')}
+                className="px-2 py-1 text-xs"
+                style={{
+                  backgroundColor: mode === 'job' ? 'var(--bg-elevated)' : 'transparent',
+                }}
+              >
+                {isZh ? '作业日志' : 'Job Tail'}
+              </button>
+            </div>
           )}
-        </button>
+        </div>
 
-        <button
-          type="button"
-          onClick={onToggle}
-          aria-label={open ? t.termCollapse : t.termExpand}
-          className="btn-surface min-h-11 min-w-11 inline-flex items-center justify-center rounded-lg shrink-0"
-        >
-          {open ? <ChevronDown className="w-4 h-4" /> : <ChevronUp className="w-4 h-4" />}
-        </button>
+        <div className="flex items-center gap-1.5 flex-wrap">
+          <div className="relative">
+            <Search className="w-3.5 h-3.5 text-lab-muted absolute left-2.5 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder={isZh ? '过滤日志...' : 'Filter logs...'}
+              aria-label={isZh ? '过滤日志' : 'Filter logs'}
+              className="lab-input min-h-11 sm:min-h-8 py-1 pl-8 pr-2 text-base sm:text-xs w-40 sm:w-52"
+            />
+          </div>
+
+          {mode === 'events' && (
+            <select
+              value={levelFilter}
+              onChange={(e) => setLevelFilter(e.target.value as LevelFilter)}
+              aria-label={isZh ? '日志级别过滤' : 'Log level filter'}
+              className="lab-select min-h-11 sm:min-h-8 py-1 px-2 text-base sm:text-xs w-24"
+            >
+              <option value="all">{isZh ? '全部' : 'All'}</option>
+              <option value="info">INFO</option>
+              <option value="success">OK</option>
+              <option value="warn">WARN</option>
+              <option value="error">ERROR</option>
+            </select>
+          )}
+
+          <button
+            type="button"
+            onClick={() => setPaused((p) => !p)}
+            aria-label={paused ? 'Resume auto-scroll' : 'Pause auto-scroll'}
+            className="lab-btn lab-btn-ghost lab-btn-sm"
+          >
+            {paused ? <Play className="w-3.5 h-3.5" /> : <Pause className="w-3.5 h-3.5" />}
+          </button>
+          <button
+            type="button"
+            onClick={handleCopy}
+            aria-label={isZh ? '复制日志' : 'Copy logs'}
+            className="lab-btn lab-btn-ghost lab-btn-sm"
+          >
+            <Copy className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={handleDownload}
+            aria-label={isZh ? '下载日志' : 'Download logs'}
+            className="lab-btn lab-btn-ghost lab-btn-sm"
+          >
+            <Download className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close log drawer"
+            className="lab-btn lab-btn-ghost lab-btn-sm"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
       </div>
 
-      {/* Expanded Body */}
-      {open && (
-        <div className="border-t flex flex-col h-72" data-testid="terminal-drawer-body">
-          <div className="p-2 sm:px-4 border-b flex flex-wrap items-center gap-2">
-            <div className="relative flex-1 min-w-[160px]">
-              <Search className="w-3.5 h-3.5 text-lab-muted absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-              <input
-                type="search"
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                placeholder={t.termSearchPlaceholder}
-                aria-label={t.termSearchPlaceholder}
-                data-testid="terminal-search"
-                className="w-full min-h-11 pl-8 pr-3 rounded-lg lab-elevated text-xs text-lab-primary placeholder:text-lab-muted"
-              />
-            </div>
-
-            <div
-              className="flex flex-wrap items-center gap-1"
-              role="group"
-              aria-label={t.termTitle}
-            >
-              {(['all', 'info', 'success', 'warn', 'error'] as LevelFilter[]).map((lvl) => (
-                <button
-                  key={lvl}
-                  type="button"
-                  onClick={() => setLevelFilter(lvl)}
-                  data-testid={`terminal-filter-${lvl}`}
-                  className={`min-h-11 min-w-11 px-2.5 rounded-lg text-xs font-medium transition-colors ${
-                    levelFilter === lvl
-                      ? 'btn-primary-cyan'
-                      : 'btn-surface text-lab-secondary'
-                  }`}
-                >
-                  {levelLabels[lvl]}
-                </button>
-              ))}
-            </div>
-
-            <div className="flex items-center gap-1.5 ml-auto">
-              <button
-                type="button"
-                onClick={() => setPaused((p) => !p)}
-                aria-label={paused ? t.termResumeScroll : t.termPauseScroll}
-                aria-pressed={paused}
-                data-testid="terminal-pause-btn"
-                className="btn-surface min-h-11 min-w-11 px-3 rounded-lg text-xs inline-flex items-center justify-center gap-1.5"
-              >
-                {paused ? (
-                  <Play className="w-3.5 h-3.5 text-accent-emerald" />
-                ) : (
-                  <Pause className="w-3.5 h-3.5 text-accent-amber" />
-                )}
-                <span className="hidden sm:inline">
-                  {paused ? t.termResumeScroll : t.termPauseScroll}
-                </span>
-              </button>
-              <button
-                type="button"
-                onClick={handleCopy}
-                aria-label={t.termCopyBtn}
-                data-testid="terminal-copy-btn"
-                className="btn-surface min-h-11 min-w-11 px-2.5 rounded-lg text-xs inline-flex items-center justify-center gap-1.5"
-              >
-                <Copy className="w-3.5 h-3.5" />
-                <span className="hidden md:inline">{t.termCopyBtn}</span>
-              </button>
-              <button
-                type="button"
-                onClick={handleDownload}
-                aria-label={t.termDownloadBtn}
-                data-testid="terminal-download-btn"
-                className="btn-surface min-h-11 min-w-11 px-2.5 rounded-lg text-xs inline-flex items-center justify-center gap-1.5"
-              >
-                <Download className="w-3.5 h-3.5" />
-                <span className="hidden md:inline">{t.termDownloadBtn}</span>
-              </button>
-            </div>
+      <div
+        ref={scrollRef}
+        onScroll={handleScroll}
+        className="flex-1 overflow-y-auto px-3 py-2 lab-mono text-xs"
+        style={{ backgroundColor: 'var(--bg-canvas)' }}
+      >
+        {rows.length === 0 ? (
+          <div className="py-8 text-center text-lab-muted">
+            {isZh ? '暂无匹配日志记录。' : 'No matching log entries.'}
           </div>
-
-          <div
-            ref={scrollRef}
-            className="flex-1 overflow-y-auto p-3 sm:px-4 font-mono text-xs space-y-1.5 lab-canvas"
-          >
-            {filtered.length === 0 ? (
-              <div className="py-8 text-center text-lab-secondary">{t.termEmpty}</div>
-            ) : (
-              filtered.map((ev) => {
-                const badgeTone =
-                  ev.level === 'error'
-                    ? 'text-accent-rose'
-                    : ev.level === 'warn'
-                      ? 'text-accent-amber'
-                      : ev.level === 'success'
-                        ? 'text-accent-emerald'
-                        : 'text-accent-cyan';
-                const stableKey = `${ev.id}-${ev.created_at}-${ev.type}-${ev.message.slice(0, 24)}`;
+        ) : (
+          <div style={{ height: `${virt.totalHeight}px`, position: 'relative' }}>
+            <div style={{ transform: `translateY(${virt.offsetY}px)` }}>
+              {visibleSlice.map((row) => {
+                const color =
+                  row.level === 'error'
+                    ? 'var(--sig-danger)'
+                    : row.level === 'warn'
+                      ? 'var(--sig-warn)'
+                      : row.level === 'success'
+                        ? 'var(--sig-live)'
+                        : 'var(--text-secondary)';
                 return (
                   <div
-                    key={stableKey}
-                    className="flex flex-col sm:flex-row sm:items-start gap-0.5 sm:gap-2 leading-relaxed min-w-0"
+                    key={row.key}
+                    style={{ height: `${ROW_HEIGHT}px`, lineHeight: `${ROW_HEIGHT}px`, color }}
+                    className="truncate whitespace-nowrap"
                   >
-                    <div className="flex items-center gap-2 shrink-0">
-                      <span className="tabular-nums text-lab-muted">
-                        {formatEventTime(ev.created_at)}
-                      </span>
-                      <span className={`uppercase font-semibold ${badgeTone}`}>
-                        {levelLabels[ev.level] ?? ev.level}
-                      </span>
-                      <span className="text-lab-secondary break-anywhere">[{ev.type}]</span>
-                    </div>
-                    <span className="text-lab-primary min-w-0 flex-1 break-anywhere">
-                      {ev.message}
-                    </span>
+                    {row.text}
                   </div>
                 );
-              })
-            )}
+              })}
+            </div>
           </div>
-        </div>
-      )}
+        )}
+      </div>
     </section>
   );
 };
+
+export default TerminalDrawer;

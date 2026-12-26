@@ -1,0 +1,47 @@
+<!-- colab_easy2use Marimo Dual-Lab Shared Head (RUN mode only) -->
+<link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png" />
+<link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+<meta name="theme-color" id="lab-theme-color" content="#F5F5F3" />
+<script>
+(function () {
+  try {
+    var params = new URLSearchParams(window.location.search || "");
+    var qTheme = (params.get("ui_theme") || "").trim().toLowerCase();
+    var cookieMatch = document.cookie.match(/(?:^|;\s*)colab_theme=([^;]+)/);
+    var cTheme = cookieMatch ? decodeURIComponent(cookieMatch[1]).trim().toLowerCase() : "";
+    var sTheme = "";
+    try { sTheme = (window.localStorage.getItem("colab_theme") || "").trim().toLowerCase(); } catch (_) {}
+    var resolved = (cTheme === "dark" || cTheme === "light")
+      ? cTheme
+      : ((qTheme === "dark" || qTheme === "light")
+          ? qTheme
+          : ((sTheme === "dark" || sTheme === "light") ? sTheme : "light"));
+    document.documentElement.dataset.theme = resolved;
+    document.documentElement.style.colorScheme = resolved;
+    var meta = document.getElementById("lab-theme-color");
+    if (meta) {
+      meta.setAttribute("content", resolved === "dark" ? "#090A0B" : "#F5F5F3");
+    }
+  } catch (_) {}
+})();
+</script>
+<style>
+  :root {
+    --lab-bg: #F5F5F3;
+    --lab-surface: #FFFFFF;
+    --lab-ink: #18181B;
+    --lab-muted: #52525B;
+    --lab-border: #D4D4D8;
+  }
+  :root[data-theme="dark"] {
+    --lab-bg: #090A0B;
+    --lab-surface: #111214;
+    --lab-ink: #F4F4F5;
+    --lab-muted: #A1A1AA;
+    --lab-border: #2E3138;
+  }
+  html, body {
+    background-color: var(--lab-bg);
+    color: var(--lab-ink);
+  }
+</style>

@@ -1,0 +1,36 @@
+# Changelog
+
+All notable changes to `colab_easy2use` are documented in this file and grounded directly in git history.
+
+## [2.1.0] — Production Hardening, Schema v3, 0-CU Learning Studio & Marimo Dual Labs
+
+### Security, Auth, RFC 9110 Static & Reverse Proxy
+- Split middleware into **3 tiers**: Anonymous Public (`/health/live`, `/health/ready`, exact static assets), Optional-Auth (`/health/protection` enforcing `admin OR direct loopback` with forwarding headers `X-Forwarded-For` / `X-Real-IP` / `Forwarded` / `Via` / `CF-Connecting-IP` denied `403`), and Mandatory-Auth with `403 csrf_origin_missing` on cookie writes.
+- Added pure ASGI `SecurityHeadersMiddleware` (`nosniff`, `XFO: DENY`, `Referrer-Policy`, `Permissions-Policy`, zero-CDN `CSP`, HTTPS `HSTS`), `ApiJsonGzipMiddleware` (honoring `Accept-Encoding: gzip;q=0`), and full-chain recursive redaction (`observability/redact.py`).
+- Implemented RFC 9110 static content negotiation (`Accept-Encoding` `q`-weights, `406` on all-`q=0`, weak/multi-list/`*` `If-None-Match` `304`, encoding-aware strong `ETag`, `Vary: Accept-Encoding`, and `404` on direct `.br`/`.gz` sidecars & dot-segment paths).
+- Eliminated static loopback fallback in reverse proxy for unbound GPU tools (`503 tunnel_not_ready` / WS `1013`), added per-(session_id, generation) transport pools, explicit per-tool proxy timeouts (`connect=3s`, `pool=10s`, `write=120s`, `read=120/300/600s`, explicit SSE `read=None`), clean pre-header `504` (no `Retry-After`) vs `503`/`502` taxonomy, bounded body streaming (`<= 256 KiB` RAM), and bidirectional `colab_theme`/`colab_lang` cookie stripping.
+- Enforced strict logout revocation (`500` on JTI persistence failure, zero default-true coercion) with `BroadcastChannel("colab_auth_channel")` cross-tab sync and JSON envelope `colab_auth_logout_ts`.
+- Upgraded SSE stream to `12.0s` SSOT heartbeat (`SSE_HEARTBEAT_INTERVAL_S`) with immediate named `event: heartbeat`, monotonic string 12-hex `event_epoch`, and RFC 9113-compliant headers (omitting `Connection: keep-alive`).
+
+### Compute Unit Safety, Schema v3, SQLite Lifecycle & Recovery
+- Locked end-to-end **integer μCU** (`1 CU = 1,000,000 μCU`) across `POST /api/v1/gpu/quote`, compile, reserve, schedule, fingerprints, and idempotent replay (replay checked before `409 revision_conflict`).
+- Added optional `COLAB_OWNER_FLOOR_CU` shared-account balance floor protecting owner headroom from non-admin starts while returning strictly redacted `shared_capacity_unavailable` (`"Shared compute capacity temporarily unavailable."`) with zero numeric leaks.
+- Added persistent Emergency Stop-All lock surviving restarts & scheduler dispatch, with admin-only revision- & drain-checked unlock (`POST /api/v1/gpu/emergency-lock/clear`).
+- Unified canonical **`StopOperation` DTO** across immediate stop, async `202`, operation polling, `stop-all`, and admin `terminate_owner` (`cleanup_pending_count: int | null`, never coerced to `0`).
+- Implemented 3-loop Watchdog health metrics (`idle_guard`, `budget_guard`, `cleanup`) driving `/health/protection` (`503` when stale), strict `U >= Q` per-session cap vs `cap - G` aggregate caps, completion-time cleanup backoff, and paid-start gating.
+- Upgraded to **Schema v3** (`legacy_usage_opening` anti-double-count with `v0 -> v3` migration & fail-closed residual guards, `operation_targets`, 5 partial unique indexes, 13-state batch queue), leak-proof `250 ms` L2 `acquire_write_barrier` with late `to_thread` reclamation, 60s background `PRAGMA wal_checkpoint(PASSIVE)` (zero routine shutdown `TRUNCATE`), and crash-consistent restore transaction log (`PREPARED -> ... -> COMMITTED`).
+- Added 3-state `fallback_chain` semantics (`null` / `[]` / list), isolated `serve --mock` DB paths, and split `playwright`+`Pillow` into the optional `e2e` dependency extra (`uv sync --frozen --extra dev --extra e2e`) with BuildKit-only production `Dockerfile`.
+
+### 0-CU Learning Studio, Marimo Dual Labs, Visual System & QA
+- Added read-only **Marimo `0.26.1` dual-lab ASGI launcher** (`notebooks/marimo_asgi.py`, `include_code=False`, explicit `/marimo/lora` & `/marimo/diffusion` mounts, strict `Origin` allowlist, Cookie scrubbing, dynamic `/marimo/healthz`, and unified workbench math engine).
+- Verified **58 cross-language Golden Math scenarios** (`tests/fixtures/golden_math_v2.json`), all 127 heterogeneous LoRA module subsets, and 6 key Marimo math checks.
+- Standardized **Solid-Cut C-E Core** BrandMark (`size >= 32px` halo gating, PNG-first `/favicon-32.png`, single mutable `<meta name="theme-color" id="lab-theme-color">`), Cookie-First `colab_theme`/`colab_lang` precedence, Light live/active `>= 5.0:1` WCAG contrast (`48/48 >= 4.5:1`), formal Vite manifest-closure bundle budgets, 4-slot admin / 3-slot user `BottomDock`, `48px` 2-row `LiveBillingBar`, and `:root --shell-bottom` `TerminalDrawer` clamp across `320×568..1440×900` + `844×390`.
+- Added mock-only release visual kit (`scripts/capture_release_visuals.py` -> `docs/assets/`) and automated Brotli `.br`, PNG metadata, SVG payload, and favicon alpha hygiene gates.
+
+## [1.0.x] — Post-v1.0.0 Dataset OCC & Editor Reconciliation Fixes
+
+- Hardened dataset editing with server-side optimistic concurrency control (`expected_revision`) and closed delayed-confirm / unmounted-GET / remount reconciliation races across Learn Studio dataset editors (`53eccb3..e32480e`).
+
+## [1.0.0] — Initial Full-Stack Release (`59e2284`)
+
+- Initial public release of `colab_easy2use` — full-stack Google Colab compute-unit workbench, 0-CU AI Learning Studio, overnight batch queue, loopback reverse proxy, and pluggable auth control plane.

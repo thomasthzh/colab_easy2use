@@ -1,51 +1,53 @@
-import {
-  CANONICAL_GPUS,
-  CANONICAL_RECIPES,
-  computeLocalJuicer,
-  computeVramFitForValues,
-} from './math';
 import type {
+  AcceleratorId,
   AcceleratorSpec,
-  AnalyticsResponse,
-  AppSettings,
+  AllocationPhase,
+  ApiErrorDetail,
+  AuthCapabilities,
+  AuthMode,
   AuthUser,
-  BatchJob,
-  CreateJobPayload,
   DatasetFormat,
   DatasetItem,
-  DatasetValidationResult,
+  DeploymentRole,
+  EmergencyLockClearResponse,
   EventLogItem,
+  ExperimentSpec,
   GpuStartPayload,
+  GpuStartPayloadV2,
   GpuStartResponse,
-  JobsListResponse,
-  JuicerMode,
-  JuicerOutcome,
+  LaunchQuote,
   LogoutResponse,
-  LoraMathRequest,
-  LoraMathResponse,
+  MemberQuotaSummary,
+  OperationResponse,
+  OperationStatus,
   OverviewState,
-  ReadyHealth,
+  RecipeCompileResponse,
   RecipeItem,
-  RecipeLaunchResponse,
   SessionRecord,
   StopAllResponse,
   TelemetrySample,
-  VramEstimateRequest,
-  VramEstimateResponse,
+  VramFitStatus,
 } from './types';
 
 export class ApiClientError extends Error {
   readonly status: number;
   readonly code: string;
+  readonly diagCode?: string | null;
+  readonly billingImpact?: string | null;
+  readonly remediation?: string | null;
+  readonly retryable?: boolean;
+  readonly ambiguousAllocation?: boolean;
   readonly requestId?: string;
   readonly details?: Record<string, unknown>;
+  readonly current?: Record<string, unknown> | null;
 
   constructor(
     status: number,
     code: string,
     message: string,
     requestId?: string,
-    details?: Record<string, unknown>
+    details?: Record<string, unknown>,
+    extra?: Partial<ApiErrorDetail>
   ) {
     super(message);
     this.name = 'ApiClientError';
@@ -53,11 +55,37 @@ export class ApiClientError extends Error {
     this.code = code;
     this.requestId = requestId;
     this.details = details;
+    this.diagCode = extra?.diag_code ?? null;
+    this.billingImpact = extra?.billing_impact ?? null;
+    this.remediation = extra?.remediation ?? null;
+    this.retryable = extra?.retryable;
+    this.ambiguousAllocation = extra?.ambiguous_allocation;
+    this.current = extra?.current ?? null;
   }
 }
 
-const STATE_CACHE_KEY = 'colab_cached_overview_v3';
-const LEGACY_CACHE_KEYS = ['colab_cached_overview_v1', 'colab_cached_overview_v2'];
+const STATE_CACHE_KEY = 'colab_cached_overview_v4';
+const LEGACY_CACHE_KEYS = [
+  'colab_cached_overview_v1',
+  'colab_cached_overview_v2',
+  'colab_cached_overview_v3',
+];
+
+const FALLBACK_GPUS: AcceleratorSpec[] = [
+  { id: 'T4', name: 'NVIDIA T4', vram_gb: 16, usable_vram_gib: 15, rate_per_hour: 1.1, tier: 'Entry', tier_zh: '入门', tflops_fp16: 65, supports_bf16: false, arch: 'sm_75' },
+  { id: 'L4', name: 'NVIDIA L4', vram_gb: 24, usable_vram_gib: 22.5, rate_per_hour: 1.6, tier: 'Balanced', tier_zh: '均衡', tflops_fp16: 121, supports_bf16: true, arch: 'sm_89' },
+  { id: 'A100', name: 'NVIDIA A100', vram_gb: 40, usable_vram_gib: 39, rate_per_hour: 7.5, tier: 'Pro', tier_zh: '专业', tflops_fp16: 312, supports_bf16: true, arch: 'sm_80' },
+  { id: 'G4', name: 'RTX PRO 6000 (G4)', vram_gb: 96, usable_vram_gib: 94.5, rate_per_hour: 10.0, tier: 'Large VRAM', tier_zh: '大显存', tflops_fp16: null, supports_bf16: true, arch: 'sm_120' },
+  { id: 'H100', name: 'NVIDIA H100', vram_gb: 80, usable_vram_gib: 79, rate_per_hour: 12.5, tier: 'Flagship', tier_zh: '旗舰', tflops_fp16: 989, supports_bf16: true, arch: 'sm_90' },
+];
+
+export function isSafeRelativePath(path: string | null | undefined): path is string {
+  if (typeof path !== 'string' || path.length === 0) return false;
+  if (!path.startsWith('/') || path.startsWith('//') || path.startsWith('/\\')) return false;
+  if (/[\x00\r\n\\]/.test(path)) return false;
+  if (path.split('?')[0]?.split('/').includes('..')) return false;
+  return true;
+}
 
 export function generateIdempotencyKey(prefix = 'ui'): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -85,6 +113,83 @@ function asNullableNumber(val: unknown): number | null {
   return null;
 }
 
+function computeSimpleVramFit(
+  minVram: number,
+  recVram: number,
+  requiresGpu: boolean,
+  targetVram: number | null
+): { fit: VramFitStatus; reason_zh: string; reason_en: string } {
+  if (!requiresGpu || minVram <= 0) return { fit: 'fits', reason_zh: '0-CU 本地', reason_en: 'No GPU VRAM' };
+  if (targetVram === null || targetVram <= 0) return { fit: 'unknown', reason_zh: '待选显卡', reason_en: 'Select GPU' };
+  if (targetVram < minVram) return { fit: 'insufficient', reason_zh: `需 ≥${minVram}G (${targetVram}G)`, reason_en: `Need >=${minVram}G (${targetVram}G)` };
+  if (targetVram < recVram) return { fit: 'tight', reason_zh: `最低 ${minVram}G/推 ${recVram}G`, reason_en: `Min ${minVram}G / Rec ${recVram}G` };
+  return { fit: 'fits', reason_zh: `充裕 (${targetVram}G)`, reason_en: `Fits (${targetVram}G)` };
+}
+
+export function normalizeQuotaSummary(raw: unknown): MemberQuotaSummary | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const q = raw as Record<string, unknown>;
+  return {
+    plan_name: String(q.plan_name ?? 'learner'),
+    compute_enabled: Boolean(q.compute_enabled),
+    daily_cap_cu: asNullableNumber(q.daily_cap_cu),
+    daily_used_cu: asNumber(q.daily_used_cu, 0),
+    period_cap_cu: asNullableNumber(q.period_cap_cu),
+    period_used_cu: asNumber(q.period_used_cu, 0),
+    session_cap_cu: asNullableNumber(q.session_cap_cu),
+    reserved_cu: asNumber(q.reserved_cu, 0),
+    available_to_commit_cu: asNumber(q.available_to_commit_cu, 0),
+    allowed_accelerators: Array.isArray(q.allowed_accelerators)
+      ? q.allowed_accelerators.map((x) => String(x).toUpperCase())
+      : [],
+    max_concurrent_sessions: asNumber(q.max_concurrent_sessions, 1),
+    expires_at_ms: asNullableNumber(q.expires_at_ms),
+    access_epoch: asNumber(q.access_epoch, 1),
+    revision: asNumber(q.revision, 1),
+  };
+}
+
+export function normalizeAuthUser(raw: unknown): AuthUser {
+  const u = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+  const modeRaw = String(u.mode ?? 'none');
+  const mode: AuthMode | string =
+    modeRaw === 'token' || modeRaw === 'forward_auth' || modeRaw === 'plugin' || modeRaw === 'none'
+      ? modeRaw
+      : modeRaw;
+  const roles = Array.isArray(u.roles) ? u.roles.map(String) : ['user'];
+  const isAdmin = roles.includes('admin') || roles.includes('owner');
+  const rawCaps = (u.capabilities && typeof u.capabilities === 'object'
+    ? u.capabilities
+    : {}) as Record<string, unknown>;
+  const quota = normalizeQuotaSummary(u.quota);
+
+  const capabilities: AuthCapabilities = {
+    use_compute: rawCaps.use_compute === true,
+    stop_all_gpu: rawCaps.stop_all_gpu === true,
+    manage_settings: rawCaps.manage_settings === true,
+    manage_members: rawCaps.manage_members === true,
+    view_global_usage: rawCaps.view_global_usage === true,
+  };
+
+  const rawAdminUrl = typeof u.admin_url === 'string' ? u.admin_url : null;
+  const rawAccountUrl = typeof u.account_url === 'string' ? u.account_url : null;
+
+  return {
+    id: String(u.id ?? 'local'),
+    display_name: typeof u.display_name === 'string' ? u.display_name : undefined,
+    roles,
+    mode,
+    can_logout: Boolean(u.can_logout ?? (mode === 'token' || mode === 'plugin')),
+    login_url: typeof u.login_url === 'string' ? u.login_url : null,
+    admin_url: isAdmin && isSafeRelativePath(rawAdminUrl) ? rawAdminUrl : null,
+    account_url: isSafeRelativePath(rawAccountUrl) ? rawAccountUrl : null,
+    pending_admin_count:
+      isAdmin && typeof u.pending_admin_count === 'number' ? u.pending_admin_count : undefined,
+    capabilities,
+    quota,
+  };
+}
+
 export function normalizeSession(raw: unknown): SessionRecord {
   const r = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
   let activeRecipes: string[] = [];
@@ -98,19 +203,34 @@ export function normalizeSession(raw: unknown): SessionRecord {
       activeRecipes = [];
     }
   }
+  const phaseRaw = String(r.allocation_phase ?? 'IDENTIFIED').toUpperCase();
+  const allocation_phase: AllocationPhase =
+    phaseRaw === 'RESERVED' ||
+    phaseRaw === 'DISPATCHED' ||
+    phaseRaw === 'IDENTIFIED' ||
+    phaseRaw === 'VERIFIED_ABSENT'
+      ? phaseRaw
+      : 'IDENTIFIED';
+
+  const stopBufferUc = asNullableNumber(r.stop_buffer_uc);
   return {
     id: String(r.id ?? r.session_id ?? 'main'),
     provider_id: r.provider_id ? String(r.provider_id) : null,
     owner: r.owner ? String(r.owner) : 'local',
+    billing_owner: r.billing_owner ? String(r.billing_owner) : null,
     name: String(r.name ?? r.session_name ?? 'main'),
     accelerator: String(r.accelerator ?? 'L4').toUpperCase(),
     high_mem: Boolean(r.high_mem),
     status: String(r.status ?? 'STOPPED').toUpperCase(),
+    allocation_phase,
     allow_scheduler: Boolean(r.allow_scheduler),
     external_unmanaged: Boolean(r.external_unmanaged),
     created_at: (r.created_at as string | number | null | undefined) ?? null,
     started_at: (r.started_at as string | number | null | undefined) ?? null,
     stopped_at: (r.stopped_at as string | number | null | undefined) ?? null,
+    stop_decided_at_ms: asNullableNumber(r.stop_decided_at_ms),
+    stop_requested_at_ms: asNullableNumber(r.stop_requested_at_ms),
+    release_verified_at_ms: asNullableNumber(r.release_verified_at_ms),
     last_probe_at: asNullableNumber(r.last_probe_at),
     gpu_util: asNullableNumber(r.gpu_util),
     vram_used_mb: asNullableNumber(r.vram_used_mb),
@@ -119,6 +239,13 @@ export function normalizeSession(raw: unknown): SessionRecord {
     power_w: asNullableNumber(r.power_w),
     cu_used: asNumber(r.cu_used, 0),
     cu_cap: r.cu_cap === null || r.cu_cap === undefined ? null : asNumber(r.cu_cap, 20),
+    stop_buffer_uc: stopBufferUc ?? undefined,
+    stop_buffer_cu:
+      asNullableNumber(r.stop_buffer_cu) ??
+      (stopBufferUc !== null ? stopBufferUc / 1_000_000 : undefined),
+    uncertain_exposure_cu: asNullableNumber(r.uncertain_exposure_cu) ?? undefined,
+    access_epoch: asNullableNumber(r.access_epoch) ?? undefined,
+    quota_revision: asNullableNumber(r.quota_revision),
     rate_per_hour: asNumber(r.rate_per_hour, 0),
     stop_reason: r.stop_reason ? String(r.stop_reason) : null,
     error: r.error ? String(r.error) : null,
@@ -126,23 +253,66 @@ export function normalizeSession(raw: unknown): SessionRecord {
   };
 }
 
+export function isVerifiedStoppedOperation(op: Pick<OperationResponse, 'status' | 'all_confirmed_stopped' | 'billing_may_continue' | 'cleanup_pending_count'> | null | undefined): boolean {
+  if (!op) return false;
+  return (
+    op.status === 'VERIFIED_STOPPED' &&
+    op.all_confirmed_stopped === true &&
+    op.billing_may_continue === false &&
+    op.cleanup_pending_count === 0
+  );
+}
+
+export function normalizeOperation(raw: unknown): OperationResponse {
+  const r = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+  const stRaw = String(r.status ?? 'PENDING').toUpperCase();
+  const status: OperationStatus =
+    stRaw === 'VERIFIED_STARTED' ||
+    stRaw === 'VERIFIED_STOPPED' ||
+    stRaw === 'CLEANUP_PENDING' ||
+    stRaw === 'FAILED'
+      ? stRaw
+      : 'PENDING';
+  // NEVER coerce missing/null cleanup_pending_count -> 0 (CONTRACT-00 §3.2)
+  const cleanupPendingCount =
+    r.cleanup_pending_count === null || r.cleanup_pending_count === undefined
+      ? null
+      : asNullableNumber(r.cleanup_pending_count);
+  return {
+    operation_id: String(r.operation_id ?? r.id ?? ''),
+    op_type: (r.op_type as OperationResponse['op_type']) ?? 'stop',
+    session_id: r.session_id ? String(r.session_id) : r.target_session_id ? String(r.target_session_id) : null,
+    target_session_id: r.target_session_id ? String(r.target_session_id) : r.session_id ? String(r.session_id) : null,
+    status,
+    access_revoked: Boolean(r.access_revoked),
+    all_confirmed_stopped: r.all_confirmed_stopped === true,
+    billing_may_continue:
+      typeof r.billing_may_continue === 'boolean'
+        ? r.billing_may_continue
+        : status !== 'VERIFIED_STOPPED',
+    cleanup_pending_count: cleanupPendingCount,
+    result: r.result && typeof r.result === 'object' ? (r.result as Record<string, unknown>) : {},
+    error_code: r.error_code ? String(r.error_code) : null,
+    created_at_ms: asNullableNumber(r.created_at_ms) ?? undefined,
+    updated_at_ms: asNullableNumber(r.updated_at_ms) ?? undefined,
+  };
+}
+
 export function normalizeRecipe(raw: unknown, targetGpuVramGb: number | null = 24): RecipeItem {
   const r = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
   const id = String(r.id ?? 'tool');
-  const fallback = CANONICAL_RECIPES.find((item) => item.id === id);
-  const minVram = asNumber(r.min_vram_gb, fallback?.min_vram_gb ?? 0);
-  const recVram = asNumber(r.recommended_vram_gb, fallback?.recommended_vram_gb ?? minVram);
-  const requiresGpu =
-    typeof r.requires_gpu === 'boolean' ? r.requires_gpu : (fallback?.requires_gpu ?? minVram > 0);
-  const computed = computeVramFitForValues(minVram, recVram, requiresGpu, targetGpuVramGb);
+  const minVram = asNumber(r.min_vram_gb, 0);
+  const recVram = asNumber(r.recommended_vram_gb, minVram);
+  const requiresGpu = typeof r.requires_gpu === 'boolean' ? r.requires_gpu : minVram > 0;
+  const computed = computeSimpleVramFit(minVram, recVram, requiresGpu, targetGpuVramGb);
 
   const rawFit = String(r.vram_fit ?? '').toLowerCase();
-  const validFit =
+  const validFit: VramFitStatus =
     rawFit === 'fits' || rawFit === 'tight' || rawFit === 'insufficient' || rawFit === 'unknown'
       ? rawFit
       : computed.fit;
 
-  const status = String(r.status ?? fallback?.status ?? 'idle').toLowerCase();
+  const status = String(r.status ?? 'idle').toLowerCase();
   const stage = String(r.stage ?? status);
   const progressPct = Math.min(
     100,
@@ -151,15 +321,15 @@ export function normalizeRecipe(raw: unknown, targetGpuVramGb: number | null = 2
 
   return {
     id,
-    name: String(r.name ?? fallback?.name ?? id),
-    stars: String(r.stars ?? fallback?.stars ?? '10k+'),
-    category: String(r.category ?? fallback?.category ?? 'ops'),
+    name: String(r.name ?? id),
+    stars: String(r.stars ?? ''),
+    category: String(r.category ?? 'ops'),
     min_vram_gb: minVram,
     recommended_vram_gb: recVram,
-    description_zh: String(r.description_zh ?? fallback?.description_zh ?? ''),
-    description_en: String(r.description_en ?? fallback?.description_en ?? ''),
-    proxy_path: String(r.proxy_path ?? fallback?.proxy_path ?? `/${id}/`),
-    port_key: String(r.port_key ?? fallback?.port_key ?? id),
+    description_zh: String(r.description_zh ?? ''),
+    description_en: String(r.description_en ?? ''),
+    proxy_path: String(r.proxy_path ?? `/${id}/`),
+    port_key: String(r.port_key ?? id),
     requires_gpu: requiresGpu,
     status,
     stage,
@@ -169,7 +339,8 @@ export function normalizeRecipe(raw: unknown, targetGpuVramGb: number | null = 2
     vram_fit: validFit,
     vram_reason_zh: String(r.vram_reason_zh || computed.reason_zh),
     vram_reason_en: String(r.vram_reason_en || computed.reason_en),
-    install_eta_s: asNumber(r.install_eta_s, fallback?.install_eta_s ?? 30),
+    install_eta_s: asNumber(r.install_eta_s, 30),
+    simulated: typeof r.simulated === 'boolean' ? r.simulated : undefined,
   };
 }
 
@@ -211,7 +382,25 @@ export function buildUnresolvedOverviewState(): OverviewState {
   return {
     bootstrapped: false,
     instance_id: null,
-    user: { id: 'local', roles: [], mode: 'unknown', can_logout: false, login_url: null },
+    event_watermark: 0,
+    deployment_role: 'active',
+    accept_paid_starts: true,
+    user: {
+      id: 'local',
+      roles: [],
+      mode: 'none',
+      can_logout: false,
+      login_url: null,
+      capabilities: {
+        use_compute: false,
+        stop_all_gpu: false,
+        manage_settings: false,
+        manage_members: false,
+        view_global_usage: false,
+      },
+      quota: null,
+    },
+    quota: null,
     mock_mode: null,
     busy: false,
     busy_action: '',
@@ -225,13 +414,15 @@ export function buildUnresolvedOverviewState(): OverviewState {
       active_reserved: 0,
       available_to_commit: null,
       estimated_cu_saved: 0,
+      estimated_hours_left: null,
+      global_usage_redacted: false,
       stale: true,
       updated_at: null,
       error: null,
     },
     active_session: null,
     sessions: [],
-    accelerators: CANONICAL_GPUS,
+    accelerators: FALLBACK_GPUS,
     juicer: null,
     telemetry_history: [],
     tunnel: {
@@ -241,10 +432,11 @@ export function buildUnresolvedOverviewState(): OverviewState {
     },
     watchdog: {
       enabled: true,
-      idle_minutes: 45,
+      idle_minutes: 15,
       gpu_busy_pct: 5,
       idle_seconds: 0,
       veto_reason: null,
+      max_runtime_minutes: 240,
     },
     queue: {
       pending: 0,
@@ -252,7 +444,7 @@ export function buildUnresolvedOverviewState(): OverviewState {
       paused: false,
       auto_stop_on_drain: true,
     },
-    recipes: CANONICAL_RECIPES,
+    recipes: [],
     logs: [],
   };
 }
@@ -262,35 +454,47 @@ export function normalizeOverviewState(raw: unknown, authoritative = true): Over
   if (!raw || typeof raw !== 'object') return base;
   const r = raw as Record<string, unknown>;
 
-  const u = (r.usage && typeof r.usage === 'object' ? r.usage : {}) as Record<string, unknown>;
-  const balance = asNullableNumber(u.balance);
-  const usage = {
-    balance,
-    rate_per_hour: asNumber(u.rate_per_hour, 0),
-    active_assignments: asNumber(u.active_assignments, 0),
-    daily_used: asNumber(u.daily_used, 0),
-    daily_cap: u.daily_cap === null || u.daily_cap === undefined ? null : asNumber(u.daily_cap, 100),
-    session_cap:
-      u.session_cap === null || u.session_cap === undefined ? null : asNumber(u.session_cap, 40),
-    active_reserved:
-      u.active_reserved !== undefined ? asNumber(u.active_reserved, 0) : undefined,
-    available_to_commit:
-      u.available_to_commit !== undefined ? asNullableNumber(u.available_to_commit) : undefined,
-    min_launch_cu: u.min_launch_cu !== undefined ? asNumber(u.min_launch_cu, 0) : undefined,
-    estimated_cu_saved: asNumber(u.estimated_cu_saved, 0),
-    stale: authoritative ? Boolean(u.stale) : true,
-    updated_at: asNullableNumber(u.updated_at),
-    error: u.error ? String(u.error) : null,
-  };
+  const user = normalizeAuthUser(r.user);
+  const quota = normalizeQuotaSummary(r.quota ?? user.quota);
+  if (quota && !user.quota) {
+    user.quota = quota;
+  }
 
-  const userObj = (r.user && typeof r.user === 'object' ? r.user : {}) as Record<string, unknown>;
-  const userMode = String(userObj.mode ?? 'none');
-  const user: AuthUser = {
-    id: String(userObj.id ?? 'local'),
-    roles: Array.isArray(userObj.roles) ? userObj.roles.map(String) : ['user'],
-    mode: userMode,
-    can_logout: Boolean(userObj.can_logout ?? (userMode === 'token' || userMode === 'plugin')),
-    login_url: userObj.login_url ? String(userObj.login_url) : null,
+  const u = (r.usage && typeof r.usage === 'object' ? r.usage : null) as Record<
+    string,
+    unknown
+  > | null;
+  const viewGlobal = Boolean(user.capabilities?.view_global_usage);
+  const redacted = u === null || (!viewGlobal && u.balance === null);
+
+  const usage = {
+    balance: viewGlobal && u ? asNullableNumber(u.balance) : null,
+    rate_per_hour: u ? asNumber(u.rate_per_hour, 0) : 0,
+    active_assignments: u ? asNumber(u.active_assignments, 0) : 0,
+    daily_used: u ? asNumber(u.daily_used, quota?.daily_used_cu ?? 0) : (quota?.daily_used_cu ?? 0),
+    daily_cap:
+      u && u.daily_cap !== undefined
+        ? asNullableNumber(u.daily_cap)
+        : (quota?.daily_cap_cu ?? null),
+    session_cap:
+      u && u.session_cap !== undefined
+        ? asNullableNumber(u.session_cap)
+        : (quota?.session_cap_cu ?? null),
+    active_reserved:
+      u && u.active_reserved !== undefined
+        ? asNumber(u.active_reserved, 0)
+        : (quota?.reserved_cu ?? 0),
+    available_to_commit:
+      u && u.available_to_commit !== undefined
+        ? asNullableNumber(u.available_to_commit)
+        : (quota?.available_to_commit_cu ?? null),
+    min_launch_cu: u && u.min_launch_cu !== undefined ? asNumber(u.min_launch_cu, 0) : undefined,
+    estimated_cu_saved: u ? asNumber(u.estimated_cu_saved, 0) : 0,
+    estimated_hours_left: viewGlobal && u ? asNullableNumber(u.estimated_hours_left) : null,
+    global_usage_redacted: redacted,
+    stale: authoritative ? Boolean(u?.stale ?? false) : true,
+    updated_at: u ? asNullableNumber(u.updated_at) : null,
+    error: u?.error ? String(u.error) : null,
   };
 
   const activeSession = r.active_session ? normalizeSession(r.active_session) : null;
@@ -300,45 +504,30 @@ export function normalizeOverviewState(raw: unknown, authoritative = true): Over
     Array.isArray(r.accelerators) && r.accelerators.length > 0
       ? r.accelerators.map((acc) => {
           const a = (acc && typeof acc === 'object' ? acc : {}) as Record<string, unknown>;
-          const id = String(a.id ?? 'L4').toUpperCase() as AcceleratorSpec['id'];
-          const canonical = CANONICAL_GPUS.find((g) => g.id === id);
+          const id = String(a.id ?? 'L4').toUpperCase() as AcceleratorId;
+          const canonical = FALLBACK_GPUS.find((g) => g.id === id);
           return {
             id,
             name: String(a.name ?? canonical?.name ?? id),
             vram_gb: asNumber(a.vram_gb, canonical?.vram_gb ?? 24),
+            usable_vram_gib:
+              asNullableNumber(a.usable_vram_gib ?? a.usable_vram_gb) ??
+              canonical?.usable_vram_gib,
             rate_per_hour: asNumber(a.rate_per_hour, canonical?.rate_per_hour ?? 1.6),
             tier: String(a.tier ?? canonical?.tier ?? 'Balanced'),
-            tier_zh: String(a.tier_zh ?? canonical?.tier_zh ?? '均衡档'),
+            tier_zh: String(a.tier_zh ?? canonical?.tier_zh ?? '均衡'),
+            tflops_fp16:
+              'tflops_fp16' in a
+                ? asNullableNumber(a.tflops_fp16)
+                : (canonical?.tflops_fp16 ?? null),
+            supports_bf16:
+              typeof a.supports_bf16 === 'boolean'
+                ? a.supports_bf16
+                : (canonical?.supports_bf16 ?? id !== 'T4'),
+            arch: typeof a.arch === 'string' ? a.arch : canonical?.arch,
           };
         })
-      : CANONICAL_GPUS;
-
-  const jRaw = (r.juicer && typeof r.juicer === 'object' ? r.juicer : null) as Record<
-    string,
-    unknown
-  > | null;
-  const jModeRaw = String(jRaw?.mode ?? 'balanced').toLowerCase();
-  const jMode: JuicerMode =
-    jModeRaw === 'economy' || jModeRaw === 'fastest' ? jModeRaw : 'balanced';
-  const fallbackJuicer = balance !== null ? computeLocalJuicer(balance, jMode) : null;
-  const juicer: JuicerOutcome | null = jRaw
-    ? {
-        lora_runs: asNumber(jRaw.lora_runs, fallbackJuicer?.lora_runs ?? 0),
-        video_clips: asNumber(jRaw.video_clips, fallbackJuicer?.video_clips ?? 0),
-        image_gens: asNumber(jRaw.image_gens, fallbackJuicer?.image_gens ?? 0),
-        hours_by_gpu:
-          jRaw.hours_by_gpu && typeof jRaw.hours_by_gpu === 'object'
-            ? Object.fromEntries(
-                Object.entries(jRaw.hours_by_gpu as Record<string, unknown>).map(([k, v]) => [
-                  k,
-                  asNumber(v, 0),
-                ])
-              )
-            : (fallbackJuicer?.hours_by_gpu ?? {}),
-        recommended_gpu: String(jRaw.recommended_gpu ?? fallbackJuicer?.recommended_gpu ?? 'L4'),
-        mode: jMode,
-      }
-    : fallbackJuicer;
+      : FALLBACK_GPUS;
 
   const telemetry_history: TelemetrySample[] = Array.isArray(r.telemetry_history)
     ? r.telemetry_history.map((s) => {
@@ -357,14 +546,12 @@ export function normalizeOverviewState(raw: unknown, authoritative = true): Over
             (vramTotalMb !== null ? Number((vramTotalMb / 1024).toFixed(2)) : null),
           temp_c: asNullableNumber(item.temp_c),
           power_w: asNullableNumber(item.power_w),
+          rate_per_hour: asNullableNumber(item.rate_per_hour),
         };
       })
     : [];
 
-  const tRaw = (r.tunnel && typeof r.tunnel === 'object' ? r.tunnel : {}) as Record<
-    string,
-    unknown
-  >;
+  const tRaw = (r.tunnel && typeof r.tunnel === 'object' ? r.tunnel : {}) as Record<string, unknown>;
   const portsRaw = (tRaw.ports && typeof tRaw.ports === 'object' ? tRaw.ports : {}) as Record<
     string,
     unknown
@@ -372,6 +559,9 @@ export function normalizeOverviewState(raw: unknown, authoritative = true): Over
   const tunnel = {
     alive: Boolean(tRaw.alive),
     session: tRaw.session ? String(tRaw.session) : null,
+    session_id: tRaw.session_id ? String(tRaw.session_id) : null,
+    generation: asNullableNumber(tRaw.generation) ?? undefined,
+    degraded: Boolean(tRaw.degraded),
     ports: {
       marimo: Boolean(portsRaw.marimo),
       llama: Boolean(portsRaw.llama),
@@ -388,10 +578,11 @@ export function normalizeOverviewState(raw: unknown, authoritative = true): Over
   >;
   const watchdog = {
     enabled: typeof wRaw.enabled === 'boolean' ? wRaw.enabled : true,
-    idle_minutes: asNumber(wRaw.idle_minutes, 45),
+    idle_minutes: asNumber(wRaw.idle_minutes, 15),
     gpu_busy_pct: asNumber(wRaw.gpu_busy_pct, 5),
     idle_seconds: asNumber(wRaw.idle_seconds, 0),
     veto_reason: wRaw.veto_reason ? String(wRaw.veto_reason) : null,
+    max_runtime_minutes: asNullableNumber(wRaw.max_runtime_minutes),
   };
 
   const qRaw = (r.queue && typeof r.queue === 'object' ? r.queue : {}) as Record<string, unknown>;
@@ -401,25 +592,51 @@ export function normalizeOverviewState(raw: unknown, authoritative = true): Over
     paused: Boolean(qRaw.paused),
     auto_stop_on_drain:
       typeof qRaw.auto_stop_on_drain === 'boolean' ? qRaw.auto_stop_on_drain : true,
+    revision: asNullableNumber(qRaw.revision) ?? undefined,
   };
 
   const activeGpuVram = activeSession
     ? (accelerators.find((g) => g.id === activeSession.accelerator)?.vram_gb ?? 24)
     : 24;
 
-  const recipes =
-    Array.isArray(r.recipes) && r.recipes.length > 0
-      ? r.recipes.map((item) => normalizeRecipe(item, activeGpuVram))
-      : CANONICAL_RECIPES.map((item) => normalizeRecipe(item, activeGpuVram));
+  const recipes = Array.isArray(r.recipes)
+    ? r.recipes.map((item) => normalizeRecipe(item, activeGpuVram))
+    : [];
 
   const logs = Array.isArray(r.logs)
     ? r.logs.map((item, idx) => normalizeEventLog(item, idx + 1))
     : [];
 
+  const maxLogId = logs.reduce((acc, item) => Math.max(acc, item.id), 0);
+  const event_watermark = asNumber(r.event_watermark, maxLogId);
+  const event_epoch =
+    typeof r.event_epoch === 'string' && r.event_epoch.trim().length > 0
+      ? r.event_epoch.trim()
+      : null;
+  const deployment_role: DeploymentRole =
+    String(r.deployment_role ?? 'active') === 'preview' ? 'preview' : 'active';
+  const canStopAll = user.capabilities?.stop_all_gpu === true;
+
   return {
     bootstrapped: authoritative,
     instance_id: authoritative && r.instance_id ? String(r.instance_id) : null,
+    event_watermark,
+    event_epoch,
+    stop_buffer_seconds: asNullableNumber(r.stop_buffer_seconds) ?? undefined,
+    slot_status: typeof r.slot_status === 'string' ? r.slot_status : null,
+    ...(canStopAll && typeof r.emergency_stop_locked === 'boolean'
+      ? { emergency_stop_locked: r.emergency_stop_locked }
+      : {}),
+    ...(canStopAll && typeof r.drain_verified === 'boolean'
+      ? { drain_verified: r.drain_verified }
+      : {}),
+    ...(canStopAll && asNullableNumber(r.lock_revision) !== null
+      ? { lock_revision: asNullableNumber(r.lock_revision)! }
+      : {}),
+    deployment_role,
+    accept_paid_starts: typeof r.accept_paid_starts === 'boolean' ? r.accept_paid_starts : true,
     user,
+    quota,
     mock_mode: authoritative && typeof r.mock_mode === 'boolean' ? r.mock_mode : null,
     busy: Boolean(r.busy),
     busy_action: String(r.busy_action ?? ''),
@@ -427,7 +644,7 @@ export function normalizeOverviewState(raw: unknown, authoritative = true): Over
     active_session: activeSession,
     sessions,
     accelerators,
-    juicer,
+    juicer: null,
     telemetry_history,
     tunnel,
     watchdog,
@@ -440,27 +657,18 @@ export function normalizeOverviewState(raw: unknown, authoritative = true): Over
 export function clearCachedOverviewState(): void {
   try {
     localStorage.removeItem(STATE_CACHE_KEY);
-    for (const k of LEGACY_CACHE_KEYS) {
-      localStorage.removeItem(k);
-    }
-  } catch {
-    // ignore
-  }
+    for (const k of LEGACY_CACHE_KEYS) localStorage.removeItem(k);
+  } catch { /* ignore */ }
 }
 
 export function loadCachedOverviewState(): OverviewState {
   try {
-    for (const k of LEGACY_CACHE_KEYS) {
-      localStorage.removeItem(k);
-    }
+    for (const k of LEGACY_CACHE_KEYS) localStorage.removeItem(k);
     const raw = localStorage.getItem(STATE_CACHE_KEY);
     if (!raw) return buildUnresolvedOverviewState();
     const parsed = JSON.parse(raw) as Record<string, unknown>;
-    const userObj = (parsed?.user && typeof parsed.user === 'object' ? parsed.user : {}) as Record<
-      string,
-      unknown
-    >;
-    if (String(userObj.mode ?? 'none') !== 'none') {
+    const u = (parsed?.user && typeof parsed.user === 'object' ? parsed.user : {}) as Record<string, unknown>;
+    if (String(u.mode ?? 'none') !== 'none') {
       localStorage.removeItem(STATE_CACHE_KEY);
       return buildUnresolvedOverviewState();
     }
@@ -476,46 +684,92 @@ export function saveCachedOverviewState(state: OverviewState): void {
       localStorage.removeItem(STATE_CACHE_KEY);
       return;
     }
-    const sanitized = {
+    localStorage.setItem(STATE_CACHE_KEY, JSON.stringify({
       user: { id: 'local', roles: state.user.roles, mode: 'none' },
       usage: state.usage,
-      juicer: state.juicer,
       watchdog: state.watchdog,
       queue: state.queue,
-    };
-    localStorage.setItem(STATE_CACHE_KEY, JSON.stringify(sanitized));
-  } catch {
-    // ignore storage quota errors
-  }
+    }));
+  } catch { /* ignore */ }
 }
 
-async function apiRequest<T>(
+function resolveDefaultTimeoutMs(path: string, method?: string): number {
+  if (path.startsWith('/health/') || path.startsWith('/api/v1/auth/')) {
+    return 8_000;
+  }
+  const upperMethod = (method ?? 'GET').toUpperCase();
+  if (
+    upperMethod === 'POST' &&
+    (path.startsWith('/api/v1/gpu/') ||
+      path.includes('/launch') ||
+      path.includes('/compile') ||
+      path.includes('/terminate') ||
+      path === '/api/v1/exec')
+  ) {
+    return 45_000;
+  }
+  return 15_000;
+}
+
+export async function apiRequest<T>(
   path: string,
-  options: RequestInit & { idempotencyKey?: string } = {}
+  options: RequestInit & { idempotencyKey?: string; timeoutMs?: number } = {}
 ): Promise<T> {
-  const headers = new Headers(options.headers ?? {});
+  const { idempotencyKey, timeoutMs, signal: callerSignal, ...fetchOpts } = options;
+  const headers = new Headers(fetchOpts.headers ?? {});
   if (!headers.has('Accept')) {
     headers.set('Accept', 'application/json');
   }
-  if (options.body && typeof options.body === 'string' && !headers.has('Content-Type')) {
+  if (fetchOpts.body && typeof fetchOpts.body === 'string' && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
-  if (options.idempotencyKey) {
-    headers.set('Idempotency-Key', options.idempotencyKey);
+  if (idempotencyKey) {
+    headers.set('Idempotency-Key', idempotencyKey);
   }
 
-  const response = await fetch(path, {
-    ...options,
-    headers,
-    credentials: 'same-origin',
-  });
+  const effectiveTimeoutMs = timeoutMs ?? resolveDefaultTimeoutMs(path, fetchOpts.method);
+  const controller = new AbortController();
+  let timedOut = false;
+  const onCallerAbort = () => controller.abort();
+  if (callerSignal) {
+    if (callerSignal.aborted) {
+      controller.abort();
+    } else {
+      callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+    }
+  }
+  const timerId =
+    effectiveTimeoutMs > 0
+      ? globalThis.setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, effectiveTimeoutMs)
+      : null;
+
+  let response: Response;
+  try {
+    response = await fetch(path, {
+      ...fetchOpts,
+      headers,
+      signal: controller.signal,
+      credentials: 'same-origin',
+    });
+  } catch (err) {
+    if (timedOut) {
+      throw new ApiClientError(408, 'timeout_error', `Request timed out after ${effectiveTimeoutMs}ms`);
+    }
+    throw err;
+  } finally {
+    if (timerId !== null) globalThis.clearTimeout(timerId);
+    if (callerSignal) callerSignal.removeEventListener('abort', onCallerAbort);
+  }
 
   if (response.status === 204) {
     return undefined as T;
   }
 
   const contentType = response.headers.get('content-type') ?? '';
-  const isJson = contentType.includes('application/json');
+  const isJson = contentType.toLowerCase().includes('application/json');
   const body = isJson
     ? await response.json().catch(() => null)
     : await response.text().catch(() => '');
@@ -523,16 +777,28 @@ async function apiRequest<T>(
   if (!response.ok) {
     if (body && typeof body === 'object' && 'error' in body) {
       const env = body as {
-        error?: { code?: string; message?: string; details?: Record<string, unknown> };
+        error?: Partial<ApiErrorDetail>;
         request_id?: string;
+        diag_code?: string;
+        billing_impact?: string;
+        remediation?: string;
         detail?: string;
       };
+      const errObj = env.error ?? {};
       throw new ApiClientError(
         response.status,
-        env.error?.code ?? `http_${response.status}`,
-        env.error?.message ?? env.detail ?? `HTTP ${response.status}`,
+        errObj.code ?? `http_${response.status}`,
+        errObj.message ?? env.detail ?? `HTTP ${response.status}`,
         env.request_id,
-        env.error?.details
+        errObj.details,
+        {
+          diag_code: errObj.diag_code ?? env.diag_code ?? null,
+          billing_impact: errObj.billing_impact ?? env.billing_impact ?? null,
+          remediation: errObj.remediation ?? env.remediation ?? null,
+          retryable: errObj.retryable,
+          ambiguous_allocation: errObj.ambiguous_allocation,
+          current: errObj.current ?? null,
+        }
       );
     }
     const detailMsg =
@@ -544,49 +810,19 @@ async function apiRequest<T>(
     throw new ApiClientError(response.status, `http_${response.status}`, detailMsg);
   }
 
-  return body as T;
-}
-
-export function normalizeBatchJob(raw: unknown): BatchJob {
-  const r = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
-  let payload: Record<string, unknown> = {};
-  if (r.payload && typeof r.payload === 'object') {
-    payload = r.payload as Record<string, unknown>;
-  } else if (typeof r.payload_json === 'string' && r.payload_json) {
-    try {
-      payload = JSON.parse(r.payload_json) as Record<string, unknown>;
-    } catch {
-      payload = {};
-    }
+  if (
+    !isJson &&
+    (contentType.toLowerCase().includes('text/html') ||
+      (typeof body === 'string' && /^\s*(?:<!doctype\s+html|<html\b)/i.test(body)))
+  ) {
+    throw new ApiClientError(
+      502,
+      'unexpected_html_response',
+      'Unexpected HTML response from API endpoint (check auth session or reverse proxy).'
+    );
   }
-  const jt = String(r.job_type ?? 'lora_finetune');
-  const job_type: BatchJob['job_type'] =
-    jt === 'comfy_batch' || jt === 'hf_download' || jt === 'custom_python' ? jt : 'lora_finetune';
 
-  return {
-    id: String(r.id ?? ''),
-    owner: r.owner ? String(r.owner) : 'local',
-    session_id: r.session_id ? String(r.session_id) : null,
-    dataset_id: r.dataset_id ? String(r.dataset_id) : null,
-    name: String(r.name ?? 'Untitled Job'),
-    job_type,
-    payload,
-    accelerator_pref: String(r.accelerator_pref ?? 'L4').toUpperCase(),
-    estimated_cu: asNumber(r.estimated_cu, 1.5),
-    cu_used: asNumber(r.cu_used, 0),
-    status: String(r.status ?? 'QUEUED').toUpperCase(),
-    priority: asNumber(r.priority, 50),
-    retries: asNumber(r.retries, 0),
-    max_retries: asNumber(r.max_retries, 2),
-    progress_pct: Math.min(100, Math.max(0, asNumber(r.progress_pct, 0))),
-    created_at: (r.created_at as string | number | undefined) ?? Date.now(),
-    started_at: (r.started_at as string | number | null | undefined) ?? null,
-    finished_at: (r.finished_at as string | number | null | undefined) ?? null,
-    exit_code: asNullableNumber(r.exit_code),
-    log_text: String(r.log_text ?? ''),
-    artifact_checksum: r.artifact_checksum ? String(r.artifact_checksum) : null,
-    error: r.error ? String(r.error) : null,
-  };
+  return body as T;
 }
 
 export function normalizeDatasetItem(raw: unknown): DatasetItem {
@@ -610,6 +846,7 @@ export function normalizeDatasetItem(raw: unknown): DatasetItem {
     owner: r.owner ? String(r.owner) : 'local',
     name: String(r.name ?? 'Dataset'),
     format,
+    revision: asNumber(r.revision, 1),
     row_count: asNumber(r.row_count, 0),
     valid_rows: asNumber(r.valid_rows, 0),
     invalid_rows: asNumber(r.invalid_rows, 0),
@@ -624,16 +861,12 @@ export function normalizeDatasetItem(raw: unknown): DatasetItem {
 }
 
 export const api = {
-  async getAuthMe(): Promise<AuthUser> {
-    const res = await apiRequest<Record<string, unknown>>('/api/v1/auth/me');
-    const mode = String(res.mode ?? 'none');
-    return {
-      id: String(res.id ?? 'local'),
-      roles: Array.isArray(res.roles) ? res.roles.map(String) : ['user'],
-      mode,
-      can_logout: Boolean(res.can_logout ?? (mode === 'token' || mode === 'plugin')),
-      login_url: res.login_url ? String(res.login_url) : null,
-    };
+  async getAuthMe(signal?: AbortSignal): Promise<AuthUser> {
+    const res = await apiRequest<Record<string, unknown>>('/api/v1/auth/me', {
+      signal,
+      cache: 'no-store',
+    });
+    return normalizeAuthUser(res);
   },
 
   async loginWithToken(tokenValue: string): Promise<{ authenticated: boolean }> {
@@ -646,30 +879,19 @@ export const api = {
   async logout(): Promise<LogoutResponse> {
     const res = await apiRequest<Record<string, unknown>>('/api/v1/auth/logout', {
       method: 'POST',
+      cache: 'no-store',
     });
+    // Strict: NEVER default missing session_revoked -> true (CONTRACT-00 §3.5)
     return {
-      ok: Boolean(res?.ok ?? true),
-      redirect_url: res?.redirect_url ? String(res.redirect_url) : null,
-      login_url: res?.login_url ? String(res.login_url) : null,
+      ok: res?.ok === true,
+      session_revoked: typeof res?.session_revoked === 'boolean' ? res.session_revoked : false,
+      revoked_jti: typeof res?.revoked_jti === 'string' ? res.revoked_jti : null,
+      redirect_url: typeof res?.redirect_url === 'string' ? res.redirect_url : null,
+      login_url: typeof res?.login_url === 'string' ? res.login_url : null,
+      federated_supported: Boolean(res?.federated_supported),
     };
   },
 
-  async getReadyHealth(): Promise<ReadyHealth> {
-    const res = await apiRequest<Record<string, unknown>>('/api/v1/health/ready');
-    return {
-      ok: Boolean(res.ok),
-      db: Boolean(res.db ?? false),
-      provider: String(res.provider ?? 'mock'),
-      mock: Boolean(res.mock ?? false),
-      auth_mode: String(res.auth_mode ?? 'none'),
-      instance_id: res.instance_id ? String(res.instance_id) : null,
-    };
-  },
-
-  /**
-   * Fetches /api/v1/state WITHOUT writing cache prematurely — caller gates cache commit
-   * by sequence number & auth epoch so superseded responses can never poison storage!
-   */
   async getState(refresh = false, signal?: AbortSignal): Promise<OverviewState> {
     const raw = await apiRequest<unknown>(`/api/v1/state${refresh ? '?refresh=1' : ''}`, {
       signal,
@@ -677,206 +899,136 @@ export const api = {
     return normalizeOverviewState(raw, true);
   },
 
-  async startGpu(payload: GpuStartPayload, idempotencyKey: string): Promise<GpuStartResponse> {
+  async getLaunchQuote(payload: {
+    accelerator: string;
+    duration_minutes?: number;
+    cu_cap?: number | null;
+    auto_fallback?: boolean;
+    fallback_chain?: string[] | null;
+    allow_higher_cost_fallback?: boolean;
+    max_rate_per_hour?: number | null;
+    min_vram_gb?: number | null;
+    require_bf16?: boolean;
+  }): Promise<LaunchQuote> {
+    return apiRequest<LaunchQuote>('/api/v1/gpu/quote', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async startGpu(
+    payload: GpuStartPayload | GpuStartPayloadV2,
+    idempotencyKey: string
+  ): Promise<GpuStartResponse> {
     const res = await apiRequest<Record<string, unknown>>('/api/v1/gpu/start', {
       method: 'POST',
       idempotencyKey,
       body: JSON.stringify(payload),
     });
+    const session = res.session
+      ? normalizeSession(res.session)
+      : normalizeSession({
+          id: res.session_id ?? res.target_session_id ?? 'main',
+          name: payload.session_name,
+          accelerator: payload.accelerator,
+          status: 'STARTING',
+        });
     return {
       ok: Boolean(res.ok ?? true),
-      session: normalizeSession(res.session),
+      operation_id: typeof res.operation_id === 'string' ? res.operation_id : null,
+      status: typeof res.status === 'string' ? (res.status as OperationStatus) : undefined,
+      session,
       fallback_used: Boolean(res.fallback_used),
       requested_accelerator: String(res.requested_accelerator ?? payload.accelerator),
-      actual_accelerator: String(
-        res.actual_accelerator ??
-          (res.session as Record<string, unknown> | undefined)?.accelerator ??
-          payload.accelerator
-      ),
+      actual_accelerator: String(res.actual_accelerator ?? session.accelerator),
     };
   },
 
-  async stopGpu(sessionId: string): Promise<{ ok: boolean; session: SessionRecord }> {
+  async stopGpu(
+    sessionId: string,
+    opts?: { expectedGeneration?: number | null; idempotencyKey?: string }
+  ): Promise<{ ok: boolean; session?: SessionRecord; operation?: OperationResponse }> {
+    const body: Record<string, unknown> = { session_id: sessionId };
+    if (opts?.expectedGeneration !== undefined && opts.expectedGeneration !== null) {
+      body.expected_generation = opts.expectedGeneration;
+    }
     const res = await apiRequest<Record<string, unknown>>('/api/v1/gpu/stop', {
       method: 'POST',
-      body: JSON.stringify({ session_id: sessionId }),
+      idempotencyKey: opts?.idempotencyKey ?? generateIdempotencyKey('stop'),
+      body: JSON.stringify(body),
     });
     return {
       ok: Boolean(res.ok ?? true),
-      session: normalizeSession(res.session),
+      session: res.session ? normalizeSession(res.session) : undefined,
+      operation: res.operation_id || res.status ? normalizeOperation(res) : undefined,
     };
   },
 
-  async stopAllGpus(): Promise<StopAllResponse> {
+  async stopAllGpus(idempotencyKey?: string): Promise<StopAllResponse> {
     const res = await apiRequest<Record<string, unknown>>('/api/v1/gpu/stop-all', {
       method: 'POST',
+      idempotencyKey: idempotencyKey ?? generateIdempotencyKey('stop-all'),
       body: JSON.stringify({ confirmed: true }),
     });
-    const cleanupPendingCount = asNumber(res.cleanup_pending_count, 0);
+    const cleanupPendingCount =
+      res.cleanup_pending_count === null || res.cleanup_pending_count === undefined
+        ? null
+        : asNullableNumber(res.cleanup_pending_count);
     return {
       ok: typeof res.ok === 'boolean' ? res.ok : cleanupPendingCount === 0,
+      operation_id: typeof res.operation_id === 'string' ? res.operation_id : null,
+      status: typeof res.status === 'string' ? (res.status as OperationStatus) : undefined,
       stopped_count: asNumber(res.stopped_count, 0),
       cleanup_pending_count: cleanupPendingCount,
+      all_confirmed_stopped:
+        typeof res.all_confirmed_stopped === 'boolean' ? res.all_confirmed_stopped : undefined,
+      billing_may_continue:
+        typeof res.billing_may_continue === 'boolean' ? res.billing_may_continue : undefined,
+      emergency_stop_locked:
+        typeof res.emergency_stop_locked === 'boolean' ? res.emergency_stop_locked : undefined,
+      drain_verified:
+        typeof res.drain_verified === 'boolean' ? res.drain_verified : undefined,
+      lock_revision: asNullableNumber(res.lock_revision) ?? undefined,
       error: res.error ? String(res.error) : null,
     };
   },
 
-  async restartTunnel(sessionName = 'main'): Promise<{ ok: boolean }> {
-    return apiRequest<{ ok: boolean }>('/api/v1/tunnel/restart', {
+  async clearEmergencyLock(expectedLockRevision: number): Promise<EmergencyLockClearResponse> {
+    const res = await apiRequest<Record<string, unknown>>('/api/v1/gpu/emergency-lock/clear', {
       method: 'POST',
-      body: JSON.stringify({ session_name: sessionName }),
-    });
-  },
-
-  async execPreset(
-    preset: 'nvidia-smi' | 'llama-log' | 'comfy-log' | 'webui-log' | 'disk-usage',
-    sessionName = 'main'
-  ): Promise<{ ok: boolean; output: string }> {
-    const res = await apiRequest<Record<string, unknown>>('/api/v1/exec', {
-      method: 'POST',
-      body: JSON.stringify({ session_name: sessionName, preset }),
+      body: JSON.stringify({ expected_lock_revision: Math.trunc(expectedLockRevision) }),
     });
     return {
-      ok: Boolean(res.ok ?? true),
-      output: String(res.output ?? ''),
+      emergency_stop_locked: Boolean(res.emergency_stop_locked),
+      drain_verified: Boolean(res.drain_verified),
+      lock_revision: asNumber(res.lock_revision, expectedLockRevision + 1),
     };
   },
 
-  async getRecipes(gpu: string, gpuVramGb: number, signal?: AbortSignal): Promise<RecipeItem[]> {
-    const res = await apiRequest<{ items?: unknown[] }>(
-      `/api/v1/recipes?gpu=${encodeURIComponent(gpu)}`,
+  async getOperation(operationId: string, signal?: AbortSignal): Promise<OperationResponse> {
+    const res = await apiRequest<Record<string, unknown>>(
+      `/api/v1/operations/${encodeURIComponent(operationId)}`,
       { signal }
     );
-    const items = Array.isArray(res.items) ? res.items : [];
-    return items.length > 0
-      ? items.map((item) => normalizeRecipe(item, gpuVramGb))
-      : CANONICAL_RECIPES.map((item) => normalizeRecipe(item, gpuVramGb));
+    return normalizeOperation(res);
   },
 
-  async launchRecipe(
-    recipeId: string,
-    sessionName = 'main',
-    sessionId?: string | null
-  ): Promise<RecipeLaunchResponse> {
-    const payload: Record<string, unknown> = {
-      session_name: sessionName,
-      confirmed: true,
-    };
-    if (sessionId) {
-      payload.session_id = sessionId;
+  async compileRecipe(
+    spec: ExperimentSpec,
+    opts?: {
+      target?: 'llama_factory' | 'comfyui' | 'marimo' | 'queue_job' | 'all';
+      accelerator?: string;
+      duration_minutes?: number;
     }
-    const res = await apiRequest<Record<string, unknown>>(
-      `/api/v1/recipes/${encodeURIComponent(recipeId)}/launch`,
-      {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      }
-    );
-    return {
-      ok: Boolean(res.ok ?? true),
-      recipe_id: String(res.recipe_id ?? recipeId),
-      status: String(res.status ?? 'deploying'),
-      error: res.error ? String(res.error) : null,
-    };
-  },
-
-  async getJobs(): Promise<JobsListResponse> {
-    const res = await apiRequest<Record<string, unknown>>('/api/v1/jobs');
-    const items = Array.isArray(res.items) ? res.items.map(normalizeBatchJob) : [];
-    return {
-      items,
-      paused: Boolean(res.paused),
-      auto_stop_on_drain:
-        typeof res.auto_stop_on_drain === 'boolean' ? res.auto_stop_on_drain : true,
-      estimated_total_cu: asNumber(
-        res.estimated_total_cu,
-        items.reduce((acc, item) => acc + item.estimated_cu, 0)
-      ),
-    };
-  },
-
-  async createJob(payload: CreateJobPayload): Promise<BatchJob> {
-    const res = await apiRequest<Record<string, unknown>>('/api/v1/jobs', {
-      method: 'POST',
-      idempotencyKey: generateIdempotencyKey('job'),
-      body: JSON.stringify(payload),
-    });
-    return normalizeBatchJob(res.item ?? res);
-  },
-
-  async updateJob(
-    jobId: string,
-    patch: { priority?: number; name?: string; accelerator_pref?: string }
-  ): Promise<BatchJob> {
-    const res = await apiRequest<Record<string, unknown>>(
-      `/api/v1/jobs/${encodeURIComponent(jobId)}`,
-      {
-        method: 'PATCH',
-        body: JSON.stringify(patch),
-      }
-    );
-    return normalizeBatchJob(res.item ?? res);
-  },
-
-  async cancelJob(jobId: string): Promise<BatchJob> {
-    const res = await apiRequest<Record<string, unknown>>(
-      `/api/v1/jobs/${encodeURIComponent(jobId)}/cancel`,
-      { method: 'POST' }
-    );
-    return normalizeBatchJob(res.item ?? res);
-  },
-
-  async retryJob(jobId: string): Promise<BatchJob> {
-    const res = await apiRequest<Record<string, unknown>>(
-      `/api/v1/jobs/${encodeURIComponent(jobId)}/retry`,
-      { method: 'POST' }
-    );
-    return normalizeBatchJob(res.item ?? res);
-  },
-
-  async deleteJob(jobId: string): Promise<void> {
-    await apiRequest(`/api/v1/jobs/${encodeURIComponent(jobId)}`, { method: 'DELETE' });
-  },
-
-  async controlQueue(
-    action: 'pause' | 'resume' | 'drain_now' | 'toggle_auto_stop',
-    autoStopOnDrain?: boolean
-  ): Promise<void> {
-    await apiRequest('/api/v1/jobs/control', {
+  ): Promise<RecipeCompileResponse> {
+    return apiRequest<RecipeCompileResponse>('/api/v1/recipes/compile', {
       method: 'POST',
       body: JSON.stringify({
-        action,
-        ...(autoStopOnDrain !== undefined ? { auto_stop_on_drain: autoStopOnDrain } : {}),
+        spec,
+        target: opts?.target ?? 'all',
+        ...(opts?.accelerator ? { accelerator: opts.accelerator } : {}),
+        ...(opts?.duration_minutes ? { duration_minutes: opts.duration_minutes } : {}),
       }),
-    });
-  },
-
-  async estimateVram(
-    payload: VramEstimateRequest,
-    signal?: AbortSignal
-  ): Promise<VramEstimateResponse> {
-    return apiRequest<VramEstimateResponse>('/api/v1/learning/vram-estimate', {
-      method: 'POST',
-      signal,
-      body: JSON.stringify(payload),
-    });
-  },
-
-  async calcLoraMath(
-    payload: LoraMathRequest,
-    signal?: AbortSignal
-  ): Promise<LoraMathResponse> {
-    return apiRequest<LoraMathResponse>('/api/v1/learning/lora-math', {
-      method: 'POST',
-      signal,
-      body: JSON.stringify(payload),
-    });
-  },
-
-  async calcJuicer(balance: number, mode: JuicerMode): Promise<JuicerOutcome> {
-    return apiRequest<JuicerOutcome>('/api/v1/learning/cu-juicer', {
-      method: 'POST',
-      body: JSON.stringify({ balance, mode }),
     });
   },
 
@@ -903,6 +1055,7 @@ export const api = {
       name: string;
       format: DatasetFormat;
       content_text: string;
+      expected_revision?: number;
       expected_updated_at?: number | null;
       expected_sha256?: string | null;
     }
@@ -912,6 +1065,12 @@ export const api = {
       format: payload.format,
       content_text: payload.content_text,
     };
+    const headers: Record<string, string> = {};
+    if (typeof payload.expected_revision === 'number') {
+      const rev = Math.trunc(payload.expected_revision);
+      bodyObj.expected_revision = rev;
+      headers['If-Match'] = String(rev);
+    }
     if (
       typeof payload.expected_updated_at === 'number' &&
       Number.isFinite(payload.expected_updated_at) &&
@@ -919,191 +1078,30 @@ export const api = {
     ) {
       bodyObj.expected_updated_at = Math.trunc(payload.expected_updated_at);
     }
-    if (typeof payload.expected_sha256 === 'string' && payload.expected_sha256.trim().length > 0) {
+    if (typeof payload.expected_sha256 === 'string' && payload.expected_sha256.trim()) {
       bodyObj.expected_sha256 = payload.expected_sha256.trim();
     }
     const res = await apiRequest<Record<string, unknown>>(
       `/api/v1/datasets/${encodeURIComponent(datasetId)}`,
-      {
-        method: 'PUT',
-        body: JSON.stringify(bodyObj),
-      }
+      { method: 'PUT', headers, body: JSON.stringify(bodyObj) }
     );
     return normalizeDatasetItem(res.item ?? res);
   },
 
-  async validateDataset(
-    format: DatasetFormat,
-    content_text: string,
-    signal?: AbortSignal
-  ): Promise<DatasetValidationResult> {
-    return apiRequest<DatasetValidationResult>('/api/v1/datasets/validate', {
-      method: 'POST',
-      signal,
-      body: JSON.stringify({ format, content_text }),
-    });
-  },
-
-  async seedStarterDataset(signal?: AbortSignal): Promise<DatasetItem> {
-    const res = await apiRequest<Record<string, unknown>>('/api/v1/datasets/starter', {
-      method: 'POST',
-      signal,
-    });
-    return normalizeDatasetItem(res.item ?? res);
-  },
-
-  async deleteDataset(datasetId: string): Promise<void> {
-    await apiRequest(`/api/v1/datasets/${encodeURIComponent(datasetId)}`, {
-      method: 'DELETE',
-    });
-  },
-
-  async getAnalytics(): Promise<AnalyticsResponse> {
-    const res = await apiRequest<Record<string, unknown>>('/api/v1/analytics');
-    const sum = (res.summary && typeof res.summary === 'object' ? res.summary : {}) as Record<
-      string,
-      unknown
-    >;
-    const sessions = Array.isArray(res.sessions) ? res.sessions.map(normalizeSession) : [];
-    const snapshots = Array.isArray(res.snapshots)
-      ? res.snapshots.map((s) => {
-          const item = (s && typeof s === 'object' ? s : {}) as Record<string, unknown>;
-          return {
-            id: item.id as number | string | undefined,
-            session_id: item.session_id ? String(item.session_id) : null,
-            sampled_at: (item.sampled_at as string | number | undefined) ?? Date.now(),
-            balance: asNumber(item.balance, 0),
-            rate_per_hour: asNumber(item.rate_per_hour, 0),
-            delta: asNumber(item.delta, 0),
-            source: item.source ? String(item.source) : 'poll',
-          };
-        })
-      : [];
-    const by_accelerator = Array.isArray(res.by_accelerator)
-      ? res.by_accelerator.map((b) => {
-          const item = (b && typeof b === 'object' ? b : {}) as Record<string, unknown>;
-          return {
-            accelerator: String(item.accelerator ?? 'L4').toUpperCase(),
-            cu_spent: asNumber(item.cu_spent ?? item.total_cu, 0),
-            sessions_count: asNumber(item.sessions_count ?? item.sessions ?? item.count, 0),
-          };
-        })
-      : [];
-
-    return {
-      summary: {
-        total_cu_spent: asNumber(sum.total_cu_spent, 0),
-        total_sessions: asNumber(sum.total_sessions, sessions.length),
-        completed_jobs: asNumber(sum.completed_jobs, 0),
-        estimated_cu_saved: asNumber(sum.estimated_cu_saved, 0),
-        avg_cu_per_job: asNumber(sum.avg_cu_per_job, 0),
-      },
-      sessions,
-      snapshots,
-      by_accelerator,
-    };
-  },
-
-  async getSettings(signal?: AbortSignal): Promise<AppSettings> {
-    const res = await apiRequest<Record<string, unknown>>('/api/v1/settings', { signal });
-    return normalizeSettings(res);
-  },
-
-  async patchSettings(patch: Partial<AppSettings>): Promise<AppSettings> {
-    const allowedKeys: (keyof AppSettings)[] = [
-      'revision',
-      'watchdog_enabled',
-      'idle_minutes',
-      'gpu_busy_pct',
-      'daily_cu_cap',
-      'session_cu_cap',
-      'auto_fallback',
-      'fallback_chain',
-      'auto_stop_on_drain',
-      'juicer_mode',
-      'theme',
-      'language',
-    ];
-    const cleanPatch: Record<string, unknown> = {};
-    for (const key of allowedKeys) {
-      if (patch[key] !== undefined) {
-        cleanPatch[key] = patch[key];
-      }
+  async deleteDataset(datasetId: string, expectedRevision?: number): Promise<void> {
+    const headers: Record<string, string> = {};
+    let qs = '';
+    if (typeof expectedRevision === 'number') {
+      const rev = Math.trunc(expectedRevision);
+      headers['If-Match'] = String(rev);
+      qs = `?expected_revision=${rev}`;
     }
-    const res = await apiRequest<Record<string, unknown>>('/api/v1/settings', {
-      method: 'PATCH',
-      body: JSON.stringify(cleanPatch),
+    await apiRequest(`/api/v1/datasets/${encodeURIComponent(datasetId)}${qs}`, {
+      method: 'DELETE',
+      headers,
     });
-    return normalizeSettings(res);
-  },
-
-  async getEvents(after = 0, limit = 100): Promise<EventLogItem[]> {
-    const res = await apiRequest<{ items?: unknown[] }>(
-      `/api/v1/events?after=${after}&limit=${limit}`
-    );
-    return Array.isArray(res.items)
-      ? res.items.map((item, idx) => normalizeEventLog(item, after + idx + 1))
-      : [];
   },
 };
-
-function normalizeSettings(res: Record<string, unknown>): AppSettings {
-  const jRaw = String(res.juicer_mode ?? 'balanced').toLowerCase();
-  const juicer_mode: JuicerMode =
-    jRaw === 'economy' || jRaw === 'fastest' ? jRaw : 'balanced';
-  const theme = res.theme === 'light' ? 'light' : 'dark';
-  const language = res.language === 'en' ? 'en' : 'zh';
-  return {
-    revision: asNumber(res.revision, 1),
-    watchdog_enabled: typeof res.watchdog_enabled === 'boolean' ? res.watchdog_enabled : true,
-    idle_minutes: asNumber(res.idle_minutes, 45),
-    gpu_busy_pct: asNumber(res.gpu_busy_pct, 5),
-    daily_cu_cap:
-      res.daily_cu_cap === null || res.daily_cu_cap === undefined
-        ? null
-        : asNumber(res.daily_cu_cap, 100),
-    session_cu_cap:
-      res.session_cu_cap === null || res.session_cu_cap === undefined
-        ? null
-        : asNumber(res.session_cu_cap, 40),
-    auto_fallback: typeof res.auto_fallback === 'boolean' ? res.auto_fallback : true,
-    fallback_chain: Array.isArray(res.fallback_chain)
-      ? res.fallback_chain.map((x) => String(x).toUpperCase())
-      : ['L4', 'A100', 'T4'],
-    auto_stop_on_drain:
-      typeof res.auto_stop_on_drain === 'boolean' ? res.auto_stop_on_drain : true,
-    juicer_mode,
-    theme,
-    language,
-    proxy_configured: Boolean(res.proxy_configured),
-    auth_mode: String(res.auth_mode ?? 'none'),
-    mock_mode: typeof res.mock_mode === 'boolean' ? res.mock_mode : false,
-  };
-}
-
-export async function triggerDownloadFromEndpoint(
-  url: string,
-  fallbackFilename: string
-): Promise<void> {
-  const response = await fetch(url, { credentials: 'same-origin' });
-  if (!response.ok) {
-    throw new ApiClientError(
-      response.status,
-      `http_${response.status}`,
-      `Export failed (${response.status})`
-    );
-  }
-  const blob = await response.blob();
-  let filename = fallbackFilename;
-  const disposition = response.headers.get('content-disposition');
-  if (disposition) {
-    const match = /filename\*?=(?:UTF-8'')?["']?([^"';]+)["']?/i.exec(disposition);
-    if (match?.[1]) {
-      filename = decodeURIComponent(match[1]);
-    }
-  }
-  triggerBlobDownload(blob, filename);
-}
 
 export function triggerBlobDownload(blob: Blob, filename: string): void {
   const objUrl = URL.createObjectURL(blob);

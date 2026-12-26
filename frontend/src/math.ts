@@ -1,3 +1,7 @@
+import { computeAdmissionReserveMicroCu, parseExactBase10 } from './math/admission';
+import { computeDiffusionSpec } from './sim/diffusionEngine';
+import { computeVramBreakdown } from './sim/vramEngine';
+export { computeAdmissionReserveMicroCu };
 import type {
   AcceleratorId,
   AcceleratorSpec,
@@ -59,16 +63,75 @@ export function roundDecimalHalfUp(value: number, digits = 2): number {
   return neg ? -result : result;
 }
 
-function parseExactBase10(value: number): { digits: bigint; exp10: number } {
-  const str = String(Math.abs(value));
-  const [mantissa = '0', expPart] = str.split(/[eE]/);
-  const exp = expPart ? parseInt(expPart, 10) : 0;
-  const [intStr = '0', fracStr = ''] = mantissa.split('.');
-  const raw = (intStr + fracStr).replace(/^0+/, '') || '0';
-  return {
-    digits: BigInt(raw),
-    exp10: exp - fracStr.length,
-  };
+/**
+ * Exact base-10 ROUND_FLOOR division matching Python's:
+ * `int((Decimal(str(num)) / Decimal(str(den))).to_integral_value(rounding=ROUND_FLOOR))`
+ * Eliminates IEEE-754 drift (e.g. 1.2 / 0.4 === 3, 0.3 / 0.1 === 3).
+ */
+export function divideDecimalFloor(numerator: number | string, denominator: number | string): number {
+  const numVal = typeof numerator === 'number' ? numerator : Number(numerator);
+  const denVal = typeof denominator === 'number' ? denominator : Number(denominator);
+  if (!Number.isFinite(numVal) || !Number.isFinite(denVal) || denVal === 0) {
+    return 0;
+  }
+  const num = parseExactBase10(numerator);
+  const den = parseExactBase10(denominator);
+  if (num.digits === 0n || den.digits === 0n) return 0;
+
+  const shift = num.exp10 - den.exp10;
+  let scaledNum = num.digits;
+  let scaledDen = den.digits;
+  if (shift >= 0) {
+    scaledNum *= 10n ** BigInt(shift);
+  } else {
+    scaledDen *= 10n ** BigInt(-shift);
+  }
+
+  const q = scaledNum / scaledDen;
+  const rem = scaledNum % scaledDen;
+  const neg = num.neg !== den.neg;
+  if (!neg) return Number(q);
+  return -Number(rem > 0n ? q + 1n : q);
+}
+
+export function resolveFallbackChain(
+  requested: AcceleratorId,
+  serverDefault: readonly AcceleratorId[],
+  opts: {
+    auto_fallback?: boolean;
+    fallback_chain?: readonly AcceleratorId[] | null;
+    allow_higher?: boolean;
+    max_rate_per_hour?: number | null;
+  } = {}
+): AcceleratorId[] {
+  const rateOf = (id: AcceleratorId) => CANONICAL_GPUS.find((g) => g.id === id)?.rate_per_hour ?? Infinity;
+  const reqRate = rateOf(requested);
+  if (opts.auto_fallback === false) return [requested];
+  const rawList = opts.fallback_chain === null || opts.fallback_chain === undefined ? serverDefault : opts.fallback_chain;
+  if (rawList.length === 0) return [requested];
+  if (opts.allow_higher) {
+    if (opts.max_rate_per_hour == null || !Number.isFinite(opts.max_rate_per_hour)) {
+      throw new Error('allow_higher requires explicit max_rate_per_hour');
+    }
+    const maxRate = opts.max_rate_per_hour;
+    const out: AcceleratorId[] = [requested];
+    for (const cand of rawList) {
+      if (out.includes(cand)) continue;
+      if (rateOf(cand) <= maxRate) out.push(cand);
+    }
+    return out;
+  }
+  const out: AcceleratorId[] = [requested];
+  let prevRate = reqRate;
+  for (const cand of rawList) {
+    if (out.includes(cand)) continue;
+    const candRate = rateOf(cand);
+    if (candRate <= prevRate) {
+      out.push(cand);
+      prevRate = candRate;
+    }
+  }
+  return out;
 }
 
 /**
@@ -142,11 +205,66 @@ export function isFreshSensorTimestamp(
 }
 
 export const CANONICAL_GPUS: AcceleratorSpec[] = [
-  { id: 'T4', name: 'NVIDIA T4', vram_gb: 16, rate_per_hour: 1.1, tier: 'Economy', tier_zh: '经济档' },
-  { id: 'L4', name: 'NVIDIA L4', vram_gb: 24, rate_per_hour: 1.6, tier: 'Balanced', tier_zh: '均衡主力' },
-  { id: 'A100', name: 'NVIDIA A100', vram_gb: 40, rate_per_hour: 7.5, tier: 'Fast', tier_zh: '高速计算' },
-  { id: 'G4', name: 'RTX PRO 6000 (G4)', vram_gb: 96, rate_per_hour: 10.0, tier: 'Flagship VRAM', tier_zh: '超大显存旗舰' },
-  { id: 'H100', name: 'NVIDIA H100', vram_gb: 80, rate_per_hour: 12.5, tier: 'Flagship Speed', tier_zh: '极速算力旗舰' },
+  {
+    id: 'T4',
+    name: 'NVIDIA T4',
+    vram_gb: 16,
+    usable_vram_gib: 15.0,
+    rate_per_hour: 1.1,
+    tier: 'Economy',
+    tier_zh: '经济档',
+    tflops_fp16: 65.0,
+    supports_bf16: false,
+    arch: 'sm_75',
+  },
+  {
+    id: 'L4',
+    name: 'NVIDIA L4',
+    vram_gb: 24,
+    usable_vram_gib: 22.5,
+    rate_per_hour: 1.6,
+    tier: 'Balanced',
+    tier_zh: '均衡主力',
+    tflops_fp16: 121.0,
+    supports_bf16: true,
+    arch: 'sm_89',
+  },
+  {
+    id: 'A100',
+    name: 'NVIDIA A100',
+    vram_gb: 40,
+    usable_vram_gib: 39.0,
+    rate_per_hour: 7.5,
+    tier: 'Fast',
+    tier_zh: '高速计算',
+    tflops_fp16: 312.0,
+    supports_bf16: true,
+    arch: 'sm_80',
+  },
+  {
+    id: 'G4',
+    name: 'RTX PRO 6000 (G4)',
+    vram_gb: 96,
+    usable_vram_gib: 94.5,
+    rate_per_hour: 10.0,
+    tier: 'Flagship VRAM',
+    tier_zh: '超大显存旗舰',
+    tflops_fp16: null,
+    supports_bf16: true,
+    arch: 'sm_120',
+  },
+  {
+    id: 'H100',
+    name: 'NVIDIA H100',
+    vram_gb: 80,
+    usable_vram_gib: 79.0,
+    rate_per_hour: 12.5,
+    tier: 'Flagship Speed',
+    tier_zh: '极速算力旗舰',
+    tflops_fp16: 989.0,
+    supports_bf16: true,
+    arch: 'sm_90',
+  },
 ];
 
 export const VALID_GPU_IDS: ReadonlySet<AcceleratorId> = new Set<AcceleratorId>([
@@ -423,136 +541,132 @@ export function computeLocalJuicer(balanceInput: number, mode: JuicerMode): Juic
   }
 
   return {
-    lora_runs: safeBalance > 0 ? Math.floor(safeBalance / cfg.cu_per_lora) : 0,
-    video_clips: safeBalance > 0 ? Math.floor(safeBalance / cfg.cu_per_video) : 0,
-    image_gens: safeBalance > 0 ? Math.floor(safeBalance / cfg.cu_per_image) : 0,
+    lora_runs: safeBalance > 0 ? divideDecimalFloor(safeBalance, cfg.cu_per_lora) : 0,
+    video_clips: safeBalance > 0 ? divideDecimalFloor(safeBalance, cfg.cu_per_video) : 0,
+    image_gens: safeBalance > 0 ? divideDecimalFloor(safeBalance, cfg.cu_per_image) : 0,
     hours_by_gpu,
     recommended_gpu: cfg.recommended_gpu,
     mode,
   };
 }
 
+const DEFAULT_MODULE_NAMES_4 = ['q_proj', 'k_proj', 'v_proj', 'o_proj'] as const;
+const DEFAULT_MODULE_NAMES_7 = [
+  'q_proj',
+  'k_proj',
+  'v_proj',
+  'o_proj',
+  'gate_proj',
+  'up_proj',
+  'down_proj',
+] as const;
+
 export function computeLocalLoraMath(req: LoraMathRequest): LoraMathResponse {
   const h = Math.max(64, Math.trunc(req.hidden_size));
   const layers = Math.max(1, Math.trunc(req.num_layers));
   const r = Math.max(1, Math.trunc(req.rank));
   const a = Math.max(0.01, Number(req.alpha));
-  const modules = Math.max(1, Math.trunc(req.target_modules));
+  const rsLora = Boolean(req.rs_lora);
 
-  const base_params = layers * modules * h * h;
-  const trainable_params = layers * modules * (2 * h * r);
-  const reduction_pct = roundDecimalHalfUp(Math.max(0, (1 - trainable_params / base_params) * 100), 4);
-  const adapter_mb = roundDecimalHalfUp((trainable_params * 2) / (1024 * 1024), 2);
-  const scaling_factor = roundDecimalHalfUp(a / r, 4);
+  const inferredKv =
+    req.kv_dim ?? (h === 3584 ? 512 : h === 4096 || h === 5120 || h === 8192 ? 1024 : h);
+  const inferredFf =
+    req.ffn_dim ??
+    (h === 3584 ? 18944 : h === 4096 ? 14336 : h === 5120 ? 13824 : h === 8192 ? 28672 : h * 4);
+
+  const names =
+    req.target_module_names && req.target_module_names.length > 0
+      ? req.target_module_names
+      : req.target_modules === 7
+        ? [...DEFAULT_MODULE_NAMES_7]
+        : req.target_modules === 4
+          ? [...DEFAULT_MODULE_NAMES_4]
+          : null;
+
+  let base_params = 0;
+  let trainable_params = 0;
+
+  if (names) {
+    for (const name of names) {
+      let dIn = h;
+      let dOut = h;
+      if (name === 'k_proj' || name === 'v_proj') {
+        dOut = inferredKv;
+      } else if (name === 'gate_proj' || name === 'up_proj') {
+        dOut = inferredFf;
+      } else if (name === 'down_proj') {
+        dIn = inferredFf;
+        dOut = h;
+      }
+      base_params += layers * dIn * dOut;
+      trainable_params += layers * r * (dIn + dOut);
+    }
+  } else {
+    const modules = Math.max(1, Math.trunc(req.target_modules));
+    base_params = layers * modules * h * h;
+    trainable_params = layers * modules * (2 * h * r);
+  }
+
+  const ratioOfTarget = base_params > 0 ? (trainable_params / base_params) * 100 : 0;
+  const totalModel = req.total_model_params && req.total_model_params > 0 ? req.total_model_params : undefined;
+  const ratioOfModel = totalModel ? (trainable_params / totalModel) * 100 : undefined;
+  const reduction_pct = roundDecimalHalfUp(Math.max(0, 100 - ratioOfTarget), 4);
+  const adapter_mib = roundDecimalHalfUp((trainable_params * 2) / (1024 * 1024), 4);
+  const scaling_factor = roundDecimalHalfUp(rsLora ? a / Math.sqrt(r) : a / r, 6);
 
   return {
     base_params,
+    total_model_params: totalModel,
     trainable_params,
     reduction_pct,
-    adapter_mb,
+    ratio_of_target_pct: roundDecimalHalfUp(ratioOfTarget, 6),
+    ratio_of_model_pct: ratioOfModel !== undefined ? roundDecimalHalfUp(ratioOfModel, 6) : undefined,
+    adapter_mb: roundDecimalHalfUp(adapter_mib, 2),
+    adapter_mib,
     scaling_factor,
+    rs_lora: rsLora,
+    evidence_level: 'exact',
   };
 }
 
-const QUANT_BYTES_PER_PARAM: Record<string, number> = {
-  fp32: 4.0,
-  fp16: 2.0,
-  bf16: 2.0,
-  fp8: 1.05,
-  int8: 1.05,
-  nf4: 0.58,
-  fp4: 0.58,
-  int4: 0.58,
-  q4: 0.58,
-  q4_k_m: 0.62,
-};
-
 /**
- * Exact decimal half-up parity with backend/colab_easy2use/services/juicer.py:estimate_vram
- * Including supports_bf16=False on Turing T4 -> status: 'insufficient' BEFORE memory-fit evaluation!
+ * Calibrated GiB (2^30) VRAM estimator delegated directly to src/sim/vramEngine.ts
+ * so legacy helpers stay strictly in parity with the 0-CU Lab engine.
  */
 export function computeLocalVramEstimate(req: VramEstimateRequest): VramEstimateResponse {
-  const safeParamsB = Math.max(0.1, Number(req.params_b));
-  const safeRank = Math.max(0, Math.trunc(req.lora_rank));
-  const safeSeqLen = Math.max(128, Math.trunc(req.seq_len));
-  const safeBatch = Math.max(1, Math.trunc(req.batch_size));
-  const qKey = (req.quant || 'nf4').toLowerCase();
-  const bytesPerParam = QUANT_BYTES_PER_PARAM[qKey] ?? 0.58;
-  const mKey = req.mode;
+  const numKvHeads =
+    req.kv_dim !== undefined && Number.isFinite(req.kv_dim)
+      ? Math.max(1, Math.round(req.kv_dim / 128))
+      : undefined;
+  const res = computeVramBreakdown({
+    params_b: req.params_b,
+    quant: req.quant,
+    mode: req.mode,
+    lora_rank: req.lora_rank,
+    seq_len: req.seq_len,
+    batch_size: req.batch_size,
+    num_layers: req.num_layers,
+    num_kv_heads: numKvHeads,
+    head_dim: numKvHeads !== undefined ? 128 : undefined,
+  });
 
-  const scaleSqrt = Math.sqrt(safeParamsB / 7.0);
-  const rawWeights = safeParamsB * bytesPerParam;
-  const rawKv = 0.55 * scaleSqrt * (safeSeqLen / 2048.0) * (safeBatch / 2.0);
+  const weights_gb = roundDecimalHalfUp(res.weights_gib, 2);
+  const kv_cache_gb = roundDecimalHalfUp(res.kv_cache_gib, 2);
+  const gradients_gb = roundDecimalHalfUp(res.gradients_gib, 2);
+  const optimizer_gb = roundDecimalHalfUp(res.optimizer_gib, 2);
+  const activations_gb = roundDecimalHalfUp(res.activations_gib, 2);
+  const total_gb = roundDecimalHalfUp(res.total_gib, 2);
 
-  let rawGradients = 0;
-  let rawOptimizer = 0;
-  let rawActivations = 0;
-
-  if (mKey === 'inference') {
-    rawActivations = 0.9 + 0.45 * scaleSqrt * (safeSeqLen / 2048.0) * (safeBatch / 2.0);
-  } else if (mKey === 'lora') {
-    const effRank = Math.max(1, safeRank);
-    const trainableB = safeParamsB * 0.002 * (effRank / 16.0);
-    rawGradients = Math.max(0.05, trainableB * 4.0 + 0.12 * scaleSqrt);
-    rawOptimizer = Math.max(0.1, trainableB * 12.0 + 0.35 * scaleSqrt);
-    const quantActFactor = bytesPerParam >= 2.0 ? 1.35 : 1.0;
-    rawActivations =
-      1.2 + 1.15 * quantActFactor * scaleSqrt * (safeSeqLen / 2048.0) * (safeBatch / 2.0);
-  } else {
-    rawGradients = safeParamsB * 2.0;
-    rawOptimizer = safeParamsB * 8.0;
-    rawActivations = 1.6 + 2.4 * scaleSqrt * (safeSeqLen / 2048.0) * (safeBatch / 2.0);
-  }
-
-  const weights_gb = roundDecimalHalfUp(rawWeights, 2);
-  const kv_cache_gb = roundDecimalHalfUp(rawKv, 2);
-  const gradients_gb = roundDecimalHalfUp(rawGradients, 2);
-  const optimizer_gb = roundDecimalHalfUp(rawOptimizer, 2);
-  const activations_gb = roundDecimalHalfUp(rawActivations, 2);
-  const total_gb = roundDecimalHalfUp(
-    weights_gb + kv_cache_gb + gradients_gb + optimizer_gb + activations_gb,
-    2
-  );
-
-  let firstFits: AcceleratorId | null = null;
-  let firstTight: AcceleratorId | null = null;
-
-  const sortedByCost = [...CANONICAL_GPUS].sort((a, b) => a.rate_per_hour - b.rate_per_hour);
-  const compatById = new Map<AcceleratorId, GpuCompatEntry>();
-
-  for (const spec of sortedByCost) {
-    const headroom = roundDecimalHalfUp(spec.vram_gb - total_gb, 2);
-    const comfortMargin = Math.max(2.0, spec.vram_gb * 0.15);
-    const bf16Unsupported = qKey === 'bf16' && spec.id === 'T4';
-
-    let status: 'fits' | 'tight' | 'insufficient';
-    if (bf16Unsupported) {
-      status = 'insufficient';
-    } else if (headroom >= comfortMargin) {
-      status = 'fits';
-      if (firstFits === null) {
-        firstFits = spec.id;
-      }
-    } else if (headroom >= 0) {
-      status = 'tight';
-      if (firstTight === null) {
-        firstTight = spec.id;
-      }
-    } else {
-      status = 'insufficient';
-    }
-
-    compatById.set(spec.id, {
-      id: spec.id,
-      name: spec.name,
-      vram_gb: spec.vram_gb,
-      status,
-      headroom_gb: headroom,
-    });
-  }
-
-  const gpu_compat = CANONICAL_GPUS.map((g) => compatById.get(g.id)!);
-  const recommended_gpu = firstFits ?? firstTight ?? null;
+  const gpu_compat: GpuCompatEntry[] = res.gpu_assessments.map((g) => ({
+    id: g.id,
+    name: g.name,
+    vram_gb: g.vram_gb,
+    usable_vram_gib: g.usable_gib,
+    status: g.status,
+    headroom_gb: roundDecimalHalfUp(g.headroom_gib, 2),
+    reason: g.reason_code,
+    tflops_fp16: g.tflops_fp16,
+  }));
 
   return {
     weights_gb,
@@ -562,22 +676,20 @@ export function computeLocalVramEstimate(req: VramEstimateRequest): VramEstimate
     activations_gb,
     total_gb,
     gpu_compat,
-    recommended_gpu,
+    recommended_gpu: res.recommended_gpu,
   };
 }
 
 export interface DiffusionLabResult {
-  curve: { step: number; noisePct: number; detailPct: number }[];
+  curve: { step: number; alphaBar: number; snrDb: number }[];
   vramGb: number;
   estSecondsL4: number;
-  cuCostByGpu: Record<AcceleratorId, number>;
+  cuCostByGpu: Record<AcceleratorId, number | null>;
   latentShape: string;
-  cfgWarning: 'low' | 'optimal' | 'high';
 }
 
 /**
- * Shared SDXL/Flux reference benchmark matching notebooks/02_diffusion_scaling_and_quant.py:
- * 1024x1024, 24 steps, guided CFG (>1.05) -> 16.0s on L4, 32.0s on T4, 5.5s on A100, 4.0s on G4, 2.8s on H100.
+ * Diffusion trajectory & VRAM-gated cost helper delegated directly to src/sim/diffusionEngine.ts.
  */
 export function computeDiffusionEstimate(params: {
   steps: number;
@@ -585,69 +697,38 @@ export function computeDiffusionEstimate(params: {
   width: number;
   height: number;
   frames: number;
+  family?: 'sdxl' | 'flux' | 'video';
 }): DiffusionLabResult {
-  const steps = Math.max(4, params.steps);
-  const pixelsFactor = (params.width * params.height) / (1024 * 1024);
-  const stepFactor = steps / 24.0;
-  const frameFactor = params.frames <= 1 ? 1 : 1 + (params.frames - 1) * 0.14;
-  // Standard guided CFG (>1.05) uses 2 UNet/DiT evaluations (reference baseline = 1.0); unguided CFG=1.0 is 0.5x
-  const cfgFactor = params.cfg > 1.05 ? 1.0 : 0.5;
+  const family = params.family ?? (params.frames > 1 ? 'video' : 'sdxl');
+  const spec = computeDiffusionSpec({
+    family,
+    width: params.width,
+    height: params.height,
+    frames: params.frames,
+    steps: params.steps,
+    cfg: params.cfg,
+    is_distilled_preset: params.steps === 1 && params.cfg <= 1,
+  });
 
-  const baseWeightsGb = params.frames > 1 ? 13.8 : 9.6;
-  const activationGb = pixelsFactor * frameFactor * (params.cfg > 1.05 ? 2.15 : 1.35);
-  const vramGb = roundDecimalHalfUp(baseWeightsGb + activationGb, 1);
-
-  const rawL4Seconds = 16.0 * pixelsFactor * stepFactor * frameFactor * cfgFactor;
-  const estSecondsL4 = Math.max(0.5, roundDecimalHalfUp(rawL4Seconds, 1));
-
-  const baseSecondsAtRef: Record<AcceleratorId, number> = {
-    T4: 32.0,
-    L4: 16.0,
-    A100: 5.5,
-    G4: 4.0,
-    H100: 2.8,
-  };
-
-  const cuCostByGpu = {} as Record<AcceleratorId, number>;
-  for (const gpu of CANONICAL_GPUS) {
-    const secs =
-      baseSecondsAtRef[gpu.id] * pixelsFactor * stepFactor * frameFactor * cfgFactor;
-    cuCostByGpu[gpu.id] = roundDecimalHalfUp((secs / 3600) * gpu.rate_per_hour, 4);
+  const cuCostByGpu = {} as Record<AcceleratorId, number | null>;
+  let estSecondsL4 = 0.2;
+  for (const q of spec.gpu_quotes) {
+    cuCostByGpu[q.id] = q.cu_per_image !== null ? roundDecimalHalfUp(q.cu_per_image, 6) : null;
+    if (q.id === 'L4' && q.est_seconds !== null) {
+      estSecondsL4 = roundDecimalHalfUp(q.est_seconds, 2);
+    }
   }
-
-  // Cosine noise schedule alpha_bar(t) matching notebooks/02_diffusion_scaling_and_quant.py
-  const curve: { step: number; noisePct: number; detailPct: number }[] = [];
-  const samplePoints = Math.min(steps, 28);
-  for (let i = 0; i <= samplePoints; i++) {
-    const progress = i / samplePoints; // 0 (pure noise) -> 1 (denoised)
-    const tNoise = 1 - progress;
-    const stepNum = Math.round(progress * steps);
-    const alphaBar = Math.pow(
-      Math.cos(((tNoise + 0.008) / 1.008) * (Math.PI / 2.0)),
-      2
-    );
-    const detailPct = roundDecimalHalfUp(alphaBar * 100, 1);
-    const noisePct = roundDecimalHalfUp((1 - alphaBar) * 100, 1);
-    curve.push({ step: stepNum, noisePct, detailPct });
-  }
-
-  const latentH = Math.round(params.height / 8);
-  const latentW = Math.round(params.width / 8);
-  const latentF = params.frames <= 1 ? 1 : Math.max(1, Math.ceil((params.frames - 1) / 8) + 1);
-  const latentShape =
-    params.frames <= 1
-      ? `[1, 16, ${latentH}, ${latentW}]`
-      : `[1, 16, ${latentF}, ${latentH}, ${latentW}]`;
-
-  const cfgWarning = params.cfg < 4.0 ? 'low' : params.cfg > 9.0 ? 'high' : 'optimal';
 
   return {
-    curve,
-    vramGb,
+    curve: spec.trajectory.map((pt) => ({
+      step: pt.step,
+      alphaBar: pt.alpha_bar,
+      snrDb: pt.clamped_snr_db,
+    })),
+    vramGb: spec.required_vram_gib,
     estSecondsL4,
     cuCostByGpu,
-    latentShape,
-    cfgWarning,
+    latentShape: spec.latent_shape_text,
   };
 }
 

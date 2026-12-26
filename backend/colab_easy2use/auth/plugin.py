@@ -4,13 +4,16 @@ import hashlib
 import importlib
 import importlib.util
 import inspect
+import logging
 import os
 from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI
 
-from .base import AuthBackend
+from .base import AUTH_PLUGIN_API_VERSION, AuthBackend
+
+logger = logging.getLogger(__name__)
 
 _RESERVED_PUBLIC_PREFIXES: tuple[str, ...] = (
     "/api",
@@ -114,12 +117,26 @@ def _validate_string_tuple(raw: Any, *, attr_name: str, plugin_spec: str) -> tup
     return tuple(x.strip().lower() for x in raw)
 
 
+def _is_strict_plugin_version_enforced(state: Any) -> bool:
+    cfg = getattr(state, "config", None)
+    if cfg is not None:
+        if getattr(cfg, "is_production", False) or not getattr(cfg, "mock_mode", True):
+            return True
+        return False
+    env_name = os.environ.get("COLAB_ENV", "").strip().lower()
+    mock_raw = os.environ.get("COLAB_MOCK_MODE", "").strip().lower()
+    if env_name in {"prod", "production"}:
+        return True
+    if mock_raw in {"0", "false", "no", "off"}:
+        return True
+    return False
+
+
 def load_auth_plugin(plugin_spec: str, app: FastAPI, state: Any) -> AuthBackend:
     """Dynamically load COLAB_AUTH_PLUGIN (`pkg.mod:register_auth` or `/abs/path.py:register_auth`).
 
-    Validates that the returned backend implements both async `authenticate_http`
-    and async `authenticate_ws`, and that `public_paths` is strictly safe.
-    Raises RuntimeError on any failure to abort startup.
+    Enforces `authenticate_http`, `authenticate_ws`, strict `public_paths`, and
+    `plugin_api_version == "2.0"` fail-closed checks.
     """
     cleaned = (plugin_spec or "").strip()
     if not cleaned:
@@ -130,7 +147,6 @@ def load_auth_plugin(plugin_spec: str, app: FastAPI, state: Any) -> AuthBackend:
             "or '/abs/path/to/plugin.py:register_auth'"
         )
 
-    # Use rsplit so Windows drive letters (e.g. C:\path\plugin.py:register_auth) work cleanly.
     target, attr_name = cleaned.rsplit(":", 1)
     target = target.strip()
     attr_name = attr_name.strip()
@@ -165,7 +181,30 @@ def load_auth_plugin(plugin_spec: str, app: FastAPI, state: Any) -> AuthBackend:
             "authenticate_http(request) and async authenticate_ws(websocket)"
         )
 
-    # Validate public_paths strictly so misconfigured plugins cannot fail open!
+    # Enforce plugin_api_version == "2.0" fail-closed on mismatch or in production/non-mock deployments.
+    declared_ver = getattr(backend, "plugin_api_version", None)
+    if declared_ver is not None:
+        if str(declared_ver).strip() != AUTH_PLUGIN_API_VERSION:
+            raise RuntimeError(
+                f"Auth plugin {cleaned!r} declared incompatible plugin_api_version={declared_ver!r}; "
+                f"expected {AUTH_PLUGIN_API_VERSION!r}"
+            )
+    else:
+        if _is_strict_plugin_version_enforced(state):
+            raise RuntimeError(
+                f"Auth plugin {cleaned!r} must declare plugin_api_version = {AUTH_PLUGIN_API_VERSION!r} "
+                "(fail-closed in non-mock/production mode)"
+            )
+        logger.warning(
+            "Auth plugin %r omitted plugin_api_version; applying v2 safe defaults in mock mode",
+            cleaned,
+        )
+        try:
+            setattr(backend, "plugin_api_version", AUTH_PLUGIN_API_VERSION)
+            setattr(backend, "_legacy_v1_mock_plugin", True)
+        except Exception:
+            pass
+
     if hasattr(backend, "public_paths"):
         validated_paths = validate_plugin_public_paths(
             getattr(backend, "public_paths"), plugin_spec=cleaned
@@ -177,6 +216,20 @@ def load_auth_plugin(plugin_spec: str, app: FastAPI, state: Any) -> AuthBackend:
     else:
         setattr(backend, "public_paths", ())
 
+    if hasattr(backend, "csrf_exempt_paths"):
+        validated_csrf_exempt = validate_plugin_public_paths(
+            getattr(backend, "csrf_exempt_paths"), plugin_spec=cleaned
+        )
+        try:
+            setattr(backend, "csrf_exempt_paths", validated_csrf_exempt)
+        except Exception:
+            pass
+    else:
+        try:
+            setattr(backend, "csrf_exempt_paths", ())
+        except Exception:
+            pass
+
     if hasattr(backend, "sensitive_headers"):
         _validate_string_tuple(
             getattr(backend, "sensitive_headers"), attr_name="sensitive_headers", plugin_spec=cleaned
@@ -185,11 +238,30 @@ def load_auth_plugin(plugin_spec: str, app: FastAPI, state: Any) -> AuthBackend:
         _validate_string_tuple(
             getattr(backend, "sensitive_cookies"), attr_name="sensitive_cookies", plugin_spec=cleaned
         )
+    if hasattr(backend, "allowed_proxy_cookies"):
+        _validate_string_tuple(
+            getattr(backend, "allowed_proxy_cookies"),
+            attr_name="allowed_proxy_cookies",
+            plugin_spec=cleaned,
+        )
 
-    # Ensure standard optional attributes exist with safe defaults
     if not hasattr(backend, "mode"):
         setattr(backend, "mode", "plugin")
     if not hasattr(backend, "can_logout"):
         setattr(backend, "can_logout", callable(getattr(backend, "logout", None)))
+    if not hasattr(backend, "default_deny_cookies"):
+        try:
+            setattr(backend, "default_deny_cookies", True)
+        except Exception:
+            pass
+    if not hasattr(backend, "login_url"):
+        try:
+            setattr(backend, "login_url", None)
+        except Exception:
+            pass
+
+    mount_fn = getattr(backend, "mount_routes", None)
+    if callable(mount_fn):
+        mount_fn(app)
 
     return backend

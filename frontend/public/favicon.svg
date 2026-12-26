@@ -1,8 +1,18 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
-  <rect width="64" height="64" rx="14" fill="#090D14"/>
-  <rect x="4" y="4" width="56" height="56" rx="11" stroke="#283548" stroke-width="2"/>
-  <path d="M18 36L28 20L35 31L46 16" stroke="#22D3EE" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
-  <circle cx="46" cy="16" r="4.5" fill="#34D399"/>
-  <rect x="16" y="44" width="32" height="5" rx="2.5" fill="#22D3EE" fill-opacity="0.35"/>
-  <rect x="16" y="44" width="21" height="5" rx="2.5" fill="#34D399"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32" fill="none">
+  <style>
+    .bg{fill:#F5F5F3;stroke:#D4D7DD}
+    .fg{fill:#121316}
+    .nd{fill:#5548B8}
+    @media(prefers-color-scheme:dark){
+      .bg{fill:#090A0B;stroke:#2E3138}
+      .fg{fill:#EDEDEF}
+      .nd{fill:#B4ACFF}
+    }
+  </style>
+  <rect class="bg" x="1" y="1" width="30" height="30" rx="7" stroke-width="2"/>
+  <g transform="translate(4 4)">
+    <path class="fg" d="M18.53 5.58 A9.6 9.6 0 1 0 18.53 18.42 L15.26 15.48 A5.2 5.2 0 1 1 15.26 8.52 Z"/>
+    <rect class="fg" x="8.2" y="10.25" width="5.4" height="3.5" rx="1.2"/>
+    <circle class="nd" cx="18.8" cy="12" r="3.1"/>
+  </g>
 </svg>

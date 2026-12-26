@@ -3,23 +3,29 @@
 
 Designed to be uploaded/executed by colab_easy2use over SSH.
 - Preserves native Colab CUDA PyTorch (never replaces GPU torch with CPU wheels).
+- Serializes pip installs via VM-level flock (/tmp/colab_easy2use/pip.lock) so
+  concurrent recipe deployments never corrupt site-packages.
 - Binds every tool strictly to 127.0.0.1 so traffic flows exclusively through
   authenticated SSH loopback tunnels.
 - Installs bare WebUI stacks (`files`, `llama`, `comfy`, `webui`, `tb`) without
   bundling third-party model weights or separate inference engines.
+- Uses continuous VRAM-adaptive ComfyUI flags (`<=16 GiB -> --lowvram`,
+  `>16 and <36 -> --normalvram`, `>=36 -> --highvram`) and `Comfy-Org/ComfyUI`.
+- Launches LLaMA-Factory with `LLAMABOARD_UI=modern` and `GRADIO_ROOT_PATH=/llama`.
 - Verifies independently pinned SHA-256 digests on BOTH FileBrowser archives AND
-  extracted executables (zero trust in mutable local markers or same-source checksums).
-- Pins immutable 40-char Git commit SHAs (with clean working-tree verification),
-  checks exact installed tool versions, and passes minimal allowlisted environments
-  to every child process.
+  extracted executables, pins immutable 40-char Git commit SHAs (with clean
+  working-tree verification), compares PEP 508 versions, and passes minimal
+  allowlisted environments to every child process.
 """
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import importlib.metadata
 import os
 import platform
+import re
 import shutil
 import socket
 import subprocess
@@ -29,7 +35,20 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Iterator
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows local import safety
+    fcntl = None  # type: ignore[assignment]
+
+try:
+    from packaging.requirements import Requirement as _PackagingRequirement
+    from packaging.version import Version as _PackagingVersion
+except Exception:  # pragma: no cover - fallback when packaging unavailable
+    _PackagingRequirement = None  # type: ignore[assignment]
+    _PackagingVersion = None  # type: ignore[assignment]
 
 FILEBROWSER_VERSION = os.environ.get("COLAB_FILEBROWSER_VERSION", "v2.32.0")
 
@@ -58,6 +77,7 @@ LLAMA_FACTORY_COMMIT = os.environ.get(
     "COLAB_LLAMA_FACTORY_COMMIT", "57354fc9904fe36daa6ddd9010d4936d84188ddb"
 )
 LLAMA_FACTORY_VERSION = os.environ.get("COLAB_LLAMA_FACTORY_VERSION", "0.9.1")
+COMFYUI_REPO_URL = "https://github.com/Comfy-Org/ComfyUI.git"
 COMFYUI_COMMIT = os.environ.get(
     "COLAB_COMFYUI_COMMIT", "ee9547ba31f5f2c1de0211a09c3fb829bd8e25e6"
 )
@@ -66,6 +86,22 @@ TENSORBOARD_SPEC = os.environ.get("COLAB_TENSORBOARD_SPEC", "tensorboard==2.18.0
 
 WORKSPACE_DIR = Path(os.environ.get("COLAB_WORKSPACE", "/content/colab_easy2use"))
 LOG_DIR = Path(os.environ.get("COLAB_TOOL_LOG_DIR", "/tmp/colab_easy2use"))
+
+_PROTECTED_TORCH_PACKAGES: frozenset[str] = frozenset(
+    {"torch", "torchvision", "torchaudio", "xformers"}
+)
+BOOTSTRAP_BUDGET_SECONDS: float = 540.0
+_BOOTSTRAP_DEADLINE_MONO: float | None = None
+
+
+def _remaining_bootstrap_s(default_s: float = 300.0) -> float:
+    if _BOOTSTRAP_DEADLINE_MONO is None:
+        return default_s
+    rem = _BOOTSTRAP_DEADLINE_MONO - time.monotonic()
+    if rem <= 0:
+        raise TimeoutError(f"Bootstrap exceeded {BOOTSTRAP_BUDGET_SECONDS:.0f}s monotonic budget")
+    return min(default_s, rem)
+_PEP503_NORM_RE = re.compile(r"[-_.]+")
 
 _ALLOWED_BASE_ENV_KEYS: tuple[str, ...] = (
     "PATH",
@@ -88,6 +124,133 @@ _ALLOWED_BASE_ENV_KEYS: tuple[str, ...] = (
     "https_proxy",
     "no_proxy",
 )
+
+
+def normalize_pkg_name(name: str) -> str:
+    """PEP 503 package name normalization (protects torch/torchvision/torchaudio regardless of case/separators)."""
+    base = name.split("[", 1)[0].strip()
+    return _PEP503_NORM_RE.sub("-", base).lower()
+
+
+def is_protected_torch_requirement(raw_line: str) -> bool:
+    """Return True if a requirements line targets a protected CUDA torch package."""
+    line = raw_line.split("#", 1)[0].strip()
+    if not line or line.startswith("-"):
+        return False
+    base = line.split(";", 1)[0].strip()
+    for sep in ("==", ">=", "<=", "~=", "!=", ">", "<", "@"):
+        if sep in base:
+            base = base.split(sep, 1)[0].strip()
+            break
+    return normalize_pkg_name(base) in _PROTECTED_TORCH_PACKAGES
+
+
+def _compare_version_str(installed: str, op: str, target: str) -> bool:
+    """PEP 508 version comparison using packaging.version.Version with numeric tuple fallback."""
+    if _PackagingVersion is not None:
+        try:
+            v_inst = _PackagingVersion(installed)
+            v_tgt = _PackagingVersion(target)
+            if op == "==":
+                return v_inst == v_tgt
+            if op == "!=":
+                return v_inst != v_tgt
+            if op == ">=":
+                return v_inst >= v_tgt
+            if op == "<=":
+                return v_inst <= v_tgt
+            if op == ">":
+                return v_inst > v_tgt
+            if op == "<":
+                return v_inst < v_tgt
+            if op == "~=":
+                return v_inst >= v_tgt and v_inst.release[: max(1, len(v_tgt.release) - 1)] == v_tgt.release[: max(1, len(v_tgt.release) - 1)]
+        except Exception:
+            pass
+
+    def _ver_tuple(raw: str) -> tuple[int, ...]:
+        parts = [int(m) for m in re.findall(r"\d+", raw)]
+        return tuple(parts) if parts else (0,)
+
+    a, b = _ver_tuple(installed), _ver_tuple(target)
+    if op == "==":
+        return installed.strip() == target.strip() or a == b
+    if op == "!=":
+        return a != b
+    if op == ">=":
+        return a >= b
+    if op == "<=":
+        return a <= b
+    if op == ">":
+        return a > b
+    if op == "<":
+        return a < b
+    if op == "~=":
+        return a >= b
+    return True
+
+
+def select_comfy_vram_flag(vram_gib: float | None) -> str:
+    """Continuous VRAM-adaptive ComfyUI flag (zero gap across all GPU sizes):
+    <= 16 GiB -> --lowvram
+    > 16 and < 36 GiB -> --normalvram
+    >= 36 GiB -> --highvram
+    """
+    if vram_gib is None or vram_gib <= 16.0:
+        return "--lowvram"
+    if vram_gib < 36.0:
+        return "--normalvram"
+    return "--highvram"
+
+
+def detect_gpu_vram_gib() -> float | None:
+    """Detect total GPU VRAM in GiB via nvidia-smi or torch.cuda (returns None if CPU/unavailable)."""
+    try:
+        out = subprocess.check_output(
+            [
+                "nvidia-smi",
+                "--query-gpu=memory.total",
+                "--format=csv,noheader,nounits",
+            ],
+            env=_minimal_env(),
+            text=True,
+            timeout=5.0,
+        ).strip()
+        first = out.splitlines()[0].strip() if out else ""
+        if first:
+            mib = float(first)
+            if mib > 0:
+                return mib / 1024.0
+    except Exception:
+        pass
+    try:
+        import torch  # type: ignore
+
+        if torch.cuda.is_available():
+            total_bytes = float(torch.cuda.get_device_properties(0).total_memory)
+            if total_bytes > 0:
+                return total_bytes / float(1024**3)
+    except Exception:
+        pass
+    return None
+
+
+@contextlib.contextmanager
+def _pip_flock() -> Iterator[None]:
+    """Serialize concurrent pip installs across the VM using fcntl.flock."""
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    lock_path = LOG_DIR / "pip.lock"
+    fh = lock_path.open("a+", encoding="utf-8")
+    try:
+        if fcntl is not None:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        yield
+    finally:
+        if fcntl is not None:
+            with contextlib.suppress(Exception):
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        with contextlib.suppress(Exception):
+            fh.close()
 
 
 def _minimal_env(extra_env: dict[str, str] | None = None) -> dict[str, str]:
@@ -200,41 +363,62 @@ def _report_native_torch() -> None:
 
 
 def _is_pinned_package_installed(dist_name: str, pinned_spec: str) -> bool:
-    """Verify the installed distribution matches the exact pinned version (when == is specified)."""
+    """Verify the installed distribution satisfies the PEP 508 pinned specification."""
     try:
         installed_ver = importlib.metadata.version(dist_name)
     except importlib.metadata.PackageNotFoundError:
         return False
+    if _PackagingRequirement is not None and _PackagingVersion is not None:
+        try:
+            req = _PackagingRequirement(pinned_spec)
+            return _PackagingVersion(installed_ver) in req.specifier
+        except Exception:
+            pass
     if "==" in pinned_spec:
         expected_ver = pinned_spec.split("==", 1)[1].strip()
-        return installed_ver == expected_ver
+        return _compare_version_str(installed_ver, "==", expected_ver)
     return True
 
 
 def _requirements_satisfied(requirement_lines: list[str]) -> bool:
-    """Verify every listed requirement distribution is installed (replaces mutable marker files)."""
+    """Verify every listed PEP 508 requirement distribution & version specifier is satisfied."""
     for raw in requirement_lines:
         line = raw.split("#", 1)[0].strip()
         if not line or line.startswith("-"):
             continue
-        # Strip environment markers and extras
+        if _PackagingRequirement is not None and _PackagingVersion is not None:
+            try:
+                req = _PackagingRequirement(line)
+                if req.marker is not None and not req.marker.evaluate():
+                    continue
+                installed_ver = importlib.metadata.version(req.name)
+                if req.specifier and _PackagingVersion(installed_ver) not in req.specifier:
+                    return False
+                continue
+            except importlib.metadata.PackageNotFoundError:
+                return False
+            except Exception:
+                pass
+
         base = line.split(";", 1)[0].strip()
-        for sep in ("==", ">=", "<=", "~=", "!=", ">", "<", "@"):
-            if sep in base:
-                dist_name = base.split(sep, 1)[0].split("[", 1)[0].strip()
-                expected = base.split("==", 1)[1].strip() if sep == "==" else None
-                break
-        else:
-            dist_name = base.split("[", 1)[0].strip()
-            expected = None
+        m = re.match(r"^([A-Za-z0-9_.\-]+(?:\[[^\]]+\])?)\s*(.*)$", base)
+        if not m:
+            continue
+        dist_name = m.group(1).split("[", 1)[0].strip()
+        spec_part = m.group(2).strip()
         if not dist_name:
             continue
         try:
             installed_ver = importlib.metadata.version(dist_name)
         except importlib.metadata.PackageNotFoundError:
             return False
-        if expected is not None and installed_ver != expected:
-            return False
+        if spec_part:
+            for clause in spec_part.split(","):
+                cm = re.match(r"^(==|!=|>=|<=|~=|===|>|<)\s*(.+)$", clause.strip())
+                if cm:
+                    op, target = cm.group(1), cm.group(2).strip()
+                    if not _compare_version_str(installed_ver, op, target):
+                        return False
     return True
 
 
@@ -244,12 +428,7 @@ def _pip_install_preserving_torch(
     cwd: Path | None = None,
     hash_lockfile_env: str | None = None,
 ) -> None:
-    """Install Python packages while pinning/preserving native Colab torch/CUDA wheels.
-
-    Resolves tool-specific `hash_lockfile_env` first, then falls back to global
-    `COLAB_PIP_HASH_REQUIREMENTS`. If `COLAB_REQUIRE_HASH_LOCKS=1` is set and no
-    lockfile is configured, fails closed.
-    """
+    """Install Python packages under VM flock while pinning/preserving native Colab CUDA torch wheels."""
     tool_lock = os.environ.get(hash_lockfile_env, "").strip() if hash_lockfile_env else ""
     global_lock = os.environ.get("COLAB_PIP_HASH_REQUIREMENTS", "").strip()
     lockfile = tool_lock or global_lock
@@ -260,49 +439,51 @@ def _pip_install_preserving_torch(
         "yes",
         "on",
     }
-    if lockfile:
-        lock_path = Path(lockfile).expanduser().resolve()
-        if not lock_path.is_file():
-            raise RuntimeError(f"Configured hash-locked requirements file not found: {lock_path}")
-        _run(
-            [
-                sys.executable,
-                "-m",
-                "pip",
-                "install",
-                "--no-input",
-                "-q",
-                "--require-hashes",
-                "-r",
-                str(lock_path),
-            ],
-            cwd=cwd,
-        )
-        return
+    with _pip_flock():
+        constraints_file = LOG_DIR / "torch_constraints.txt"
+        lines: list[str] = []
+        for pkg in ("torch", "torchvision", "torchaudio"):
+            try:
+                ver = importlib.metadata.version(pkg)
+                if ver:
+                    lines.append(f"{pkg}=={ver}")
+            except importlib.metadata.PackageNotFoundError:
+                continue
+        constraint_args: list[str] = []
+        if lines:
+            constraints_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            constraint_args = ["-c", str(constraints_file)]
 
-    if require_hashes:
-        raise RuntimeError(
-            f"COLAB_REQUIRE_HASH_LOCKS=1 requires {hash_lockfile_env or 'COLAB_PIP_HASH_REQUIREMENTS'} "
-            "to point to a hash-locked requirements file"
-        )
+        if lockfile:
+            lock_path = Path(lockfile).expanduser().resolve()
+            if not lock_path.is_file():
+                raise RuntimeError(f"Configured hash-locked requirements file not found: {lock_path}")
+            _run(
+                [
+                    sys.executable,
+                    "-m",
+                    "pip",
+                    "install",
+                    "--no-input",
+                    "-q",
+                    "--require-hashes",
+                    *constraint_args,
+                    "-r",
+                    str(lock_path),
+                ],
+                cwd=cwd,
+            )
+            return
 
-    constraints_file = LOG_DIR / "torch_constraints.txt"
-    lines: list[str] = []
-    for pkg in ("torch", "torchvision", "torchaudio"):
-        try:
-            mod = __import__(pkg)
-            ver = getattr(mod, "__version__", "")
-            if ver:
-                lines.append(f"{pkg}=={ver}")
-        except Exception:
-            continue
-    base_cmd = [sys.executable, "-m", "pip", "install", "--no-input", "-q"]
-    if lines:
-        constraints_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        cmd = [*base_cmd, "-c", str(constraints_file), *packages]
-    else:
-        cmd = [*base_cmd, *packages]
-    _run(cmd, cwd=cwd)
+        if require_hashes:
+            raise RuntimeError(
+                f"COLAB_REQUIRE_HASH_LOCKS=1 requires {hash_lockfile_env or 'COLAB_PIP_HASH_REQUIREMENTS'} "
+                "to point to a hash-locked requirements file"
+            )
+
+        base_cmd = [sys.executable, "-m", "pip", "install", "--no-input", "-q"]
+        cmd = [*base_cmd, *constraint_args, *packages]
+        _run(cmd, cwd=cwd)
 
 
 def _sha256_file(path: Path) -> str:
@@ -471,6 +652,7 @@ def launch_llama() -> None:
         warmup_timeout_s=45.0,
         cwd=repo_dir,
         extra_env={
+            "LLAMABOARD_UI": "modern",
             "GRADIO_ROOT_PATH": "/llama",
             "GRADIO_SERVER_NAME": "127.0.0.1",
             "GRADIO_SERVER_PORT": "7860",
@@ -480,16 +662,16 @@ def launch_llama() -> None:
 
 
 def launch_comfy() -> None:
-    """Install bare ComfyUI WebUI at pinned commit (no bundled checkpoints/LTX-2 weights)."""
+    """Install bare ComfyUI (Comfy-Org/ComfyUI) with continuous VRAM-adaptive launch flags."""
     repo_dir = WORKSPACE_DIR / "ComfyUI"
-    _clone_pinned_commit("https://github.com/comfyanonymous/ComfyUI.git", repo_dir, COMFYUI_COMMIT)
+    _clone_pinned_commit(COMFYUI_REPO_URL, repo_dir, COMFYUI_COMMIT)
     req_file = repo_dir / "requirements.txt"
     if req_file.exists():
         raw_lines = req_file.read_text(encoding="utf-8").splitlines()
         kept = [
             ln
             for ln in raw_lines
-            if ln.strip() and not ln.strip().lower().startswith(("torch", "torchvision", "torchaudio"))
+            if ln.strip() and not is_protected_torch_requirement(ln)
         ]
         if not _requirements_satisfied(kept):
             filtered = LOG_DIR / "comfy_requirements_notorch.txt"
@@ -500,6 +682,9 @@ def launch_comfy() -> None:
                 hash_lockfile_env="COLAB_COMFY_HASH_LOCKFILE",
             )
 
+    vram_gib = detect_gpu_vram_gib()
+    vram_flag = select_comfy_vram_flag(vram_gib)
+    print(f"[bootstrap] ComfyUI VRAM adaptive mode: detected={vram_gib} GiB -> {vram_flag}", flush=True)
     _spawn_daemon(
         "comfy",
         [
@@ -509,7 +694,7 @@ def launch_comfy() -> None:
             "127.0.0.1",
             "--port",
             "8188",
-            "--highvram",
+            vram_flag,
         ],
         port=8188,
         health_path="/",
@@ -587,13 +772,20 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
+    global _BOOTSTRAP_DEADLINE_MONO
+    _BOOTSTRAP_DEADLINE_MONO = time.monotonic() + BOOTSTRAP_BUDGET_SECONDS
+
     _ensure_dirs()
-    _report_native_torch()
+    # Skip slow `import torch` for non-GPU ops tools (`files`, `tb`) (BE-05).
+    if args.tool not in {"files", "tb"}:
+        _report_native_torch()
 
     if args.tool == "all":
         for name in ("files", "tb", "llama", "comfy", "webui"):
+            _remaining_bootstrap_s()
             LAUNCHERS[name]()
     else:
+        _remaining_bootstrap_s()
         LAUNCHERS[args.tool]()
     return 0
 

@@ -1,262 +1,561 @@
 import marimo
 
-__generated_with = "0.10.0"
-app = marimo.App(width="medium", app_title="0-CU LoRA & GPU VRAM Lab — colab_easy2use")
+__generated_with = "0.26.1"
+app = marimo.App(
+    width="medium",
+    app_title="0-CU LoRA & GPU VRAM Lab — colab_easy2use",
+    html_head_file="html_head.html",
+)
 
 
 @app.cell
 def _():
-    from decimal import Decimal, ROUND_HALF_UP
+    import html as html_lib
     import math
+    from pathlib import Path
+    import sys
+
     import marimo as mo
-    return Decimal, ROUND_HALF_UP, math, mo
+
+    _repo_backend = Path(__file__).resolve().parent.parent / "backend"
+    if _repo_backend.is_dir() and str(_repo_backend) not in sys.path:
+        sys.path.insert(0, str(_repo_backend))
+
+    from colab_easy2use.services.juicer import (
+        DEFAULT_MODEL_PRESETS,
+        GPU_FP8_SUPPORT,
+        USABLE_VRAM_GIB,
+        compute_lora_math,
+        estimate_vram,
+        is_valid_quant_mode,
+    )
+
+    ALL_LORA_MODULES = [
+        "q_proj",
+        "k_proj",
+        "v_proj",
+        "o_proj",
+        "gate_proj",
+        "up_proj",
+        "down_proj",
+    ]
+    QKVO_MODULES = ["q_proj", "k_proj", "v_proj", "o_proj"]
+
+    MODEL_CATALOG_PRESETS = {
+        "3b": {
+            "model_id": "Qwen/Qwen2.5-3B-Instruct",
+            "label": "Qwen2.5-3B (3.09B, h=2048, L=36, kv=256, ff=11008)",
+            **DEFAULT_MODEL_PRESETS["Qwen/Qwen2.5-3B-Instruct"],
+        },
+        "7b": {
+            "model_id": "Qwen/Qwen2.5-7B-Instruct",
+            "label": "Qwen2.5-7B (7.62B, h=3584, L=28, kv=512, ff=18944)",
+            **DEFAULT_MODEL_PRESETS["Qwen/Qwen2.5-7B-Instruct"],
+        },
+        "8b": {
+            "model_id": "meta-llama/Llama-3-8B-Instruct",
+            "label": "Llama-3-8B (8.03B, h=4096, L=32, kv=1024, ff=14336)",
+            **DEFAULT_MODEL_PRESETS["meta-llama/Llama-3-8B-Instruct"],
+        },
+        "14b": {
+            "model_id": "Qwen/Qwen2.5-14B-Instruct",
+            "label": "Qwen2.5-14B (14.77B, h=5120, L=48, kv=1024, ff=13824)",
+            **DEFAULT_MODEL_PRESETS["Qwen/Qwen2.5-14B-Instruct"],
+        },
+        "32b": {
+            "model_id": "Qwen/Qwen2.5-32B-Instruct",
+            "label": "Qwen2.5-32B (32.76B, h=5120, L=64, kv=1024, ff=27648)",
+            **DEFAULT_MODEL_PRESETS["Qwen/Qwen2.5-32B-Instruct"],
+        },
+        "70b": {
+            "model_id": "meta-llama/Llama-3.3-70B-Instruct",
+            "label": "Llama-3.3-70B (70.55B, h=8192, L=80, kv=1024, ff=28672)",
+            **DEFAULT_MODEL_PRESETS["meta-llama/Llama-3.3-70B-Instruct"],
+        },
+    }
+
+    def parse_lora_query_params(qp):
+        def _qp_str(key: str, default: str = "") -> str:
+            raw = qp.get(key)
+            if isinstance(raw, list):
+                raw = raw[0] if raw else default
+            return str(raw).strip() if raw is not None else default
+
+        def _qp_int(key: str, default: int, lo: int, hi: int, step: int = 1) -> int:
+            raw = _qp_str(key)
+            if not raw:
+                return default
+            try:
+                val = int(round(float(raw)))
+            except ValueError:
+                return default
+            val = max(lo, min(hi, val))
+            if step > 1:
+                val = lo + ((val - lo) // step) * step
+            return val
+
+        def _qp_float(key: str, default: float, lo: float, hi: float) -> float:
+            raw = _qp_str(key)
+            if not raw:
+                return default
+            try:
+                val = float(raw)
+            except ValueError:
+                return default
+            if not math.isfinite(val):
+                return default
+            return max(lo, min(hi, val))
+
+        def _qp_bool(key: str, default: bool = False) -> bool:
+            raw = _qp_str(key).lower()
+            if raw in {"1", "true", "yes", "on"}:
+                return True
+            if raw in {"0", "false", "no", "off"}:
+                return False
+            return default
+
+        raw_model = _qp_str("model").lower()
+        preset_code = "7b"
+        if raw_model in MODEL_CATALOG_PRESETS:
+            preset_code = raw_model
+        elif "32b" in raw_model:
+            preset_code = "32b"
+        elif "70b" in raw_model:
+            preset_code = "70b"
+        elif "14b" in raw_model:
+            preset_code = "14b"
+        elif "8b" in raw_model:
+            preset_code = "8b"
+        elif "3b" in raw_model:
+            preset_code = "3b"
+
+        quant_options = ["nf4", "q4_k_m", "int8", "fp8", "bf16", "fp16", "fp32"]
+        raw_quant = _qp_str("quant", "nf4").lower()
+        quant_code = raw_quant if raw_quant in quant_options else "nf4"
+
+        raw_task = _qp_str("task", _qp_str("mode", "lora")).lower()
+        if raw_task in {"full", "full_finetune"}:
+            mode_code = "full"
+        elif raw_task in {"inference", "comfy_batch", "diffusion_image", "diffusion_video"}:
+            mode_code = "inference"
+        else:
+            mode_code = "lora"
+
+        raw_tm = _qp_str("target_modules")
+        raw_mod_alias = _qp_str("modules").lower()
+        parsed_modules: list[str] = []
+        if raw_tm:
+            seen: set[str] = set()
+            for tok in raw_tm.split(","):
+                name = tok.strip().lower()
+                if name in ALL_LORA_MODULES and name not in seen:
+                    seen.add(name)
+                    parsed_modules.append(name)
+        if not parsed_modules:
+            if raw_mod_alias == "all7":
+                parsed_modules = list(ALL_LORA_MODULES)
+            elif raw_mod_alias == "qkvo":
+                parsed_modules = list(QKVO_MODULES)
+            else:
+                parsed_modules = list(QKVO_MODULES)
+
+        raw_theme = _qp_str("ui_theme", "light").lower()
+        ui_theme = "dark" if raw_theme == "dark" else "light"
+        raw_lang = _qp_str("ui_lang", "en").lower()
+        ui_lang = "zh" if raw_lang.startswith("zh") else "en"
+
+        return {
+            "preset_code": preset_code,
+            "quant": quant_code,
+            "mode": mode_code,
+            "rs_lora": _qp_bool("rs_lora", False),
+            "target_modules": parsed_modules,
+            "rank": _qp_int("rank", 16, 1, 512),
+            "alpha": _qp_float("alpha", 32.0, 0.01, 4096.0),
+            "seq_len": _qp_int("seq_len", 2048, 128, 131072, step=128),
+            "batch_size": _qp_int("batch_size", 2, 1, 256),
+            "use_cache": _qp_bool("use_cache", True),
+            "ui_theme": ui_theme,
+            "ui_lang": ui_lang,
+        }
+
+    def evaluate_lora_vram_lab(
+        *,
+        preset_code: str,
+        quant: str,
+        mode: str,
+        target_modules: list[str],
+        rank: int,
+        alpha: float,
+        rs_lora: bool,
+        seq_len: int,
+        batch_size: int,
+        use_cache: bool = True,
+    ) -> dict:
+        spec = MODEL_CATALOG_PRESETS.get(preset_code, MODEL_CATALOG_PRESETS["7b"])
+        eff_modules = [m for m in target_modules if m in ALL_LORA_MODULES] or list(QKVO_MODULES)
+        lora_res = compute_lora_math(
+            hidden_size=spec["hidden_size"],
+            num_layers=spec["num_layers"],
+            rank=int(rank),
+            alpha=float(alpha),
+            rs_lora=bool(rs_lora),
+            kv_dim=spec["kv_dim"],
+            intermediate_size=spec["intermediate_size"],
+            module_names=eff_modules,
+            total_model_params=spec["total_model_params"],
+        )
+        vram_res = estimate_vram(
+            params_b=spec["params_b"],
+            total_model_params=spec["total_model_params"],
+            trainable_params=lora_res["trainable_params"] if mode == "lora" else None,
+            quant=quant,
+            lora_rank=int(rank),
+            seq_len=int(seq_len),
+            batch_size=int(batch_size),
+            mode=mode,
+            num_layers=spec["num_layers"],
+            hidden_size=spec["hidden_size"],
+            kv_dim=spec["kv_dim"],
+            num_kv_heads=spec["num_kv_heads"],
+            head_dim=spec["head_dim"],
+            use_cache=bool(use_cache) if mode == "inference" else False,
+        )
+        return {"spec": spec, "modules": eff_modules, "lora": lora_res, "vram": vram_res}
+
+    return (
+        ALL_LORA_MODULES,
+        DEFAULT_MODEL_PRESETS,
+        GPU_FP8_SUPPORT,
+        MODEL_CATALOG_PRESETS,
+        QKVO_MODULES,
+        USABLE_VRAM_GIB,
+        compute_lora_math,
+        estimate_vram,
+        evaluate_lora_vram_lab,
+        html_lib,
+        is_valid_quant_mode,
+        math,
+        mo,
+        parse_lora_query_params,
+    )
 
 
 @app.cell
-def _(mo):
-    mo.md(
-        """
-        # LoRA & GPU VRAM Interactive Lab (`0 CU · Local Simulation`)
+def _(
+    ALL_LORA_MODULES,
+    MODEL_CATALOG_PRESETS,
+    html_lib,
+    mo,
+    parse_lora_query_params,
+):
+    parsed_qp = parse_lora_query_params(mo.query_params())
+    ui_theme = parsed_qp["ui_theme"]
+    ui_lang = parsed_qp["ui_lang"]
+    is_dark = ui_theme == "dark"
+    is_zh = ui_lang == "zh"
 
-        Explore how **Low-Rank Adaptation (LoRA)** compresses trainable projection parameters and how
-        quantization (`NF4`, `INT8`, `BF16`, `FP16`, `FP32`) determines which Google Colab GPU fits
-        your fine-tuning run **before spending a single Compute Unit**.
+    palette = (
+        {
+            "bg": "#090A0B",
+            "surface": "#111214",
+            "surface_alt": "#181A1E",
+            "ink": "#F4F4F5",
+            "muted": "#A1A1AA",
+            "border": "#2E3138",
+            "accent": "#F97316",
+            "ok": "#22C55E",
+            "warn": "#F59E0B",
+            "uncertain": "#A855F7",
+            "danger": "#EF4444",
+            "info": "#38BDF8",
+        }
+        if is_dark
+        else {
+            "bg": "#F5F5F3",
+            "surface": "#FFFFFF",
+            "surface_alt": "#F4F4F5",
+            "ink": "#18181B",
+            "muted": "#52525B",
+            "border": "#D4D4D8",
+            "accent": "#C2410C",
+            "ok": "#137333",
+            "warn": "#B53808",
+            "uncertain": "#7E22CE",
+            "danger": "#B91C1C",
+            "info": "#0369A1",
+        }
+    )
 
-        *Formulas in this notebook match `backend/colab_easy2use/services/juicer.py` exactly.*
+    q_nav = f"?ui_theme={ui_theme}&ui_lang={ui_lang}"
+    nav_html = f"""
+    <nav aria-label="Workbench navigation" style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;padding:10px 14px;border-radius:10px;border:1px solid {palette['border']};background:{palette['surface']};color:{palette['ink']};margin-bottom:10px;">
+      <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
+        <a href="/" style="padding:5px 10px;border-radius:7px;border:1px solid {palette['border']};color:{palette['ink']};text-decoration:none;font-size:13px;font-weight:600;">← {'返回工作台' if is_zh else 'Workbench'}</a>
+        <a href="/tools" style="padding:5px 10px;border-radius:7px;border:1px solid {palette['border']};color:{palette['ink']};text-decoration:none;font-size:13px;font-weight:600;">{'工具面板' if is_zh else 'Tools'}</a>
+        <a href="/marimo/diffusion/{q_nav}" style="padding:5px 10px;border-radius:7px;border:1px solid {palette['border']};color:{palette['accent']};text-decoration:none;font-size:13px;font-weight:600;">{'切换：扩散与量化实验室' if is_zh else 'Switch: Diffusion & Quant Lab'}</a>
+      </div>
+      <span style="font-size:12px;font-weight:700;color:{palette['ok']};">0 CU · {'本地只读仿真' if is_zh else 'LOCAL READ-ONLY SIM'}</span>
+    </nav>
+    """
+
+    header_md = mo.md(
+        f"""
+        # {'LoRA 与 GPU 显存交互实验室' if is_zh else 'LoRA & GPU VRAM Interactive Lab'} (`0 CU · Local Simulation`)
+
+        {'直接复用工作台统一计算引擎：精确整数模型参数、异构 7-模块 LoRA / rsLoRA、FP32 16 B/param 全量微调、FP8 硬件门控与 GiB ($2^{30}$) 未取整 6 态适配评估。' if is_zh else 'Powered directly by the unified workbench math engine: exact integer model parameters, heterogeneous 7-module LoRA / rsLoRA, native FP32 16 B/param full fine-tuning, FP8 hardware gating, and unrounded GiB ($2^{30}$) 6-state fit assessment.'}
         """
     )
-    return
 
+    preset_options = {v["label"]: k for k, v in MODEL_CATALOG_PRESETS.items()}
+    preset_by_code = {k: v["label"] for k, v in MODEL_CATALOG_PRESETS.items()}
+    quant_options = ["nf4", "q4_k_m", "int8", "fp8", "bf16", "fp16", "fp32"]
 
-@app.cell
-def _(mo):
     model_preset = mo.ui.dropdown(
-        options={
-            "Qwen2.5 / Llama 3B (3.0B, d=2048, L=36)": "3b",
-            "Qwen2.5-7B / Llama-3-8B (7.0B, d=3584, L=28)": "7b",
-            "Qwen2.5-14B (14.8B, d=5120, L=48)": "14b",
-            "Qwen2.5-32B (32.5B, d=5120, L=64)": "32b",
-            "Llama-3-70B (70.6B, d=8192, L=80)": "70b",
-        },
-        value="Qwen2.5-7B / Llama-3-8B (7.0B, d=3584, L=28)",
+        options=preset_options,
+        value=preset_by_code[parsed_qp["preset_code"]],
         label="Base Model Preset",
     )
     quant_mode = mo.ui.dropdown(
-        options=["nf4", "q4_k_m", "int8", "bf16", "fp16", "fp32"],
-        value="nf4",
+        options=quant_options,
+        value=parsed_qp["quant"],
         label="Weight Precision",
     )
     train_mode = mo.ui.dropdown(
         options=["lora", "inference", "full"],
-        value="lora",
+        value=parsed_qp["mode"],
         label="Workload Mode",
     )
-    lora_rank = mo.ui.slider(start=4, stop=128, step=4, value=16, label="LoRA Rank (r)")
-    lora_alpha = mo.ui.slider(start=8, stop=256, step=8, value=32, label="LoRA Alpha (α)")
-    target_modules = mo.ui.slider(start=2, stop=8, step=1, value=4, label="Target Projections / Layer")
-    seq_len = mo.ui.slider(start=512, stop=16384, step=512, value=2048, label="Sequence Length")
-    batch_size = mo.ui.slider(start=1, stop=16, step=1, value=2, label="Micro Batch Size")
+    rs_lora = mo.ui.checkbox(value=parsed_qp["rs_lora"], label="rsLoRA (α / √r)")
+    target_modules_ui = mo.ui.multiselect(
+        options=ALL_LORA_MODULES,
+        value=parsed_qp["target_modules"],
+        label="Target Modules (7 Linear Projections)",
+    )
+    lora_rank = mo.ui.slider(
+        start=1,
+        stop=512,
+        step=1,
+        value=parsed_qp["rank"],
+        label="LoRA Rank (r)",
+    )
+    lora_alpha = mo.ui.number(
+        start=0.5,
+        stop=4096.0,
+        step=0.5,
+        value=parsed_qp["alpha"],
+        label="LoRA Alpha (α)",
+    )
+    seq_len = mo.ui.slider(
+        start=128,
+        stop=131072,
+        step=128,
+        value=parsed_qp["seq_len"],
+        label="Sequence Length",
+    )
+    batch_size = mo.ui.slider(
+        start=1,
+        stop=256,
+        step=1,
+        value=parsed_qp["batch_size"],
+        label="Micro Batch Size",
+    )
 
     mo.vstack(
         [
+            mo.Html(nav_html),
+            header_md,
             mo.hstack([model_preset, quant_mode, train_mode], justify="start"),
-            mo.hstack([lora_rank, lora_alpha, target_modules], justify="start"),
-            mo.hstack([seq_len, batch_size], justify="start"),
+            mo.hstack([target_modules_ui, rs_lora], justify="start"),
+            mo.hstack([lora_rank, lora_alpha, seq_len, batch_size], justify="start"),
         ]
     )
     return (
         batch_size,
+        is_zh,
         lora_alpha,
         lora_rank,
         model_preset,
+        palette,
         quant_mode,
+        rs_lora,
         seq_len,
-        target_modules,
+        target_modules_ui,
         train_mode,
     )
 
 
 @app.cell
 def _(
-    Decimal,
-    ROUND_HALF_UP,
     batch_size,
+    evaluate_lora_vram_lab,
+    html_lib,
+    is_zh,
     lora_alpha,
     lora_rank,
-    math,
     mo,
     model_preset,
+    palette,
+    parsed_qp,
     quant_mode,
+    rs_lora,
     seq_len,
-    target_modules,
+    target_modules_ui,
     train_mode,
 ):
-    def round2(value: float) -> float:
-        return float(Decimal(str(value)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
-    # Canonical coefficients matching backend/colab_easy2use/services/juicer.py
-    presets = {
-        "3b": {"params_b": 3.0, "hidden": 2048, "layers": 36},
-        "7b": {"params_b": 7.0, "hidden": 3584, "layers": 28},
-        "14b": {"params_b": 14.8, "hidden": 5120, "layers": 48},
-        "32b": {"params_b": 32.5, "hidden": 5120, "layers": 64},
-        "70b": {"params_b": 70.6, "hidden": 8192, "layers": 80},
-    }
-    quant_bytes = {
-        "fp32": 4.0,
-        "fp16": 2.0,
-        "bf16": 2.0,
-        "fp8": 1.05,
-        "int8": 1.05,
-        "nf4": 0.58,
-        "fp4": 0.58,
-        "int4": 0.58,
-        "q4": 0.58,
-        "q4_k_m": 0.62,
-    }
-    # (id, vram_gb, rate_per_hour, supports_bf16)
-    gpu_catalog = [
-        ("T4", 16.0, 1.10, False),
-        ("L4", 24.0, 1.60, True),
-        ("A100", 40.0, 7.50, True),
-        ("G4", 96.0, 10.00, True),
-        ("H100", 80.0, 12.50, True),
+    sel_modules = list(target_modules_ui.value) if target_modules_ui.value else [
+        "q_proj",
+        "k_proj",
+        "v_proj",
+        "o_proj",
     ]
+    res = evaluate_lora_vram_lab(
+        preset_code=model_preset.value,
+        quant=quant_mode.value,
+        mode=train_mode.value,
+        target_modules=sel_modules,
+        rank=int(lora_rank.value),
+        alpha=float(lora_alpha.value),
+        rs_lora=bool(rs_lora.value),
+        seq_len=int(seq_len.value),
+        batch_size=int(batch_size.value),
+        use_cache=bool(parsed_qp.get("use_cache", True)),
+    )
 
-    spec = presets[model_preset.value]
-    params_b = spec["params_b"]
-    hidden = spec["hidden"]
-    layers = spec["layers"]
-    r = lora_rank.value
-    alpha = float(lora_alpha.value)
-    modules = target_modules.value
-    seq = seq_len.value
-    bs = batch_size.value
+    spec = res["spec"]
+    lora = res["lora"]
+    vram = res["vram"]
     q_key = quant_mode.value
     m_key = train_mode.value
 
-    # LoRA math (exact match to services/juicer.py:compute_lora_math)
-    targeted_base_params = layers * modules * hidden * hidden
-    trainable_params = layers * modules * (2 * hidden * r)
-    reduction_pct = round(max(0.0, (1.0 - (trainable_params / max(targeted_base_params, 1))) * 100.0), 4)
-    adapter_mib = round((trainable_params * 2) / (1024 * 1024), 2)
-    scaling = round(alpha / max(r, 1), 4)
+    total_gib = vram["total_gib"]
+    rec_label = vram["recommended_gpu"] or "None"
+    trainable_params = lora["trainable_params"]
+    ratio_total_pct = lora["pct_of_total_model"] or 0.0
+    ratio_target_pct = lora["pct_of_target_layers"]
+    adapter_mib = lora["adapter_bf16_mib"]
+    scaling = lora["scaling_factor"]
 
-    # VRAM breakdown (exact match to services/juicer.py:estimate_vram)
-    bytes_per_param = quant_bytes.get(q_key, 0.58)
-    weights_gb = params_b * bytes_per_param
-    scale_sqrt = math.sqrt(params_b / 7.0)
-    kv_cache_gb = 0.55 * scale_sqrt * (seq / 2048.0) * (bs / 2.0)
+    status_color_map = {
+        "fits": palette["ok"],
+        "measured": palette["ok"],
+        "tight": palette["warn"],
+        "uncertain": palette["uncertain"],
+        "insufficient": palette["danger"],
+        "unsupported": palette["danger"],
+    }
 
-    if m_key == "inference":
-        gradients_gb = 0.0
-        optimizer_gb = 0.0
-        activations_gb = 0.90 + 0.45 * scale_sqrt * (seq / 2048.0) * (bs / 2.0)
-    elif m_key == "lora":
-        trainable_b = params_b * 0.002 * (r / 16.0)
-        gradients_gb = max(0.05, trainable_b * 4.0 + 0.12 * scale_sqrt)
-        optimizer_gb = max(0.10, trainable_b * 12.0 + 0.35 * scale_sqrt)
-        quant_act_factor = 1.35 if bytes_per_param >= 2.0 else 1.0
-        activations_gb = (
-            1.20
-            + 1.15 * quant_act_factor * scale_sqrt * (seq / 2048.0) * (bs / 2.0)
-        )
-    else:
-        gradients_gb = params_b * 2.0
-        optimizer_gb = params_b * 8.0
-        activations_gb = 1.60 + 2.40 * scale_sqrt * (seq / 2048.0) * (bs / 2.0)
-
-    weights_gb = round2(weights_gb)
-    kv_cache_gb = round2(kv_cache_gb)
-    gradients_gb = round2(gradients_gb)
-    optimizer_gb = round2(optimizer_gb)
-    activations_gb = round2(activations_gb)
-    total_gb = round2(weights_gb + kv_cache_gb + gradients_gb + optimizer_gb + activations_gb)
-
-    bars_svg = []
     max_vram = 96.0
-    recommended_gpu = None
-    first_fits = None
-    first_tight = None
-    for gid, vram, rate, supports_bf16 in sorted(gpu_catalog, key=lambda x: x[2]):
-        if q_key == "bf16" and not supports_bf16:
-            continue
-        headroom = round2(vram - total_gb)
-        comfort_margin = max(2.0, vram * 0.15)
-        if headroom >= comfort_margin and first_fits is None:
-            first_fits = gid
-        elif headroom >= 0.0 and first_tight is None:
-            first_tight = gid
-    recommended_gpu = first_fits or first_tight
-
-    for idx, (gid, vram, rate, supports_bf16) in enumerate(gpu_catalog):
-        y = 18 + idx * 36
-        bar_w = int((vram / max_vram) * 330)
-        req_w = min(330, int((total_gb / max_vram) * 330))
-        headroom = round2(vram - total_gb)
-        comfort_margin = max(2.0, vram * 0.15)
-        if q_key == "bf16" and not supports_bf16:
-            color = "#ef4444"
-            tag = "NO BF16 (use FP16/NF4)"
-        elif headroom >= comfort_margin:
-            color = "#22c55e"
-            tag = f"FITS (+{headroom:.2f} GB)"
-        elif headroom >= 0.0:
-            color = "#f59e0b"
-            tag = f"TIGHT (+{headroom:.2f} GB)"
+    rows_html = []
+    for entry in vram["gpu_compat"]:
+        gid = entry["id"]
+        usable = float(entry["usable_vram_gib"])
+        rate = float(entry["rate_per_hour"])
+        tflops = entry["tflops_fp16"]
+        st = entry["status"]
+        headroom = float(entry["headroom_gb"])
+        note = entry.get("note") or ""
+        color = status_color_map.get(st, palette["danger"])
+        tf_str = "—" if tflops is None else f"{tflops:.0f} TF"
+        cap_pct = min(100.0, (usable / max_vram) * 100.0)
+        fill_pct = min(cap_pct, (total_gib / max_vram) * 100.0)
+        if st == "unsupported":
+            tag = f"UNSUPPORTED ({note})" if note else "UNSUPPORTED"
+        elif st == "fits":
+            tag = f"FITS (+{headroom:.2f} GiB)"
+        elif st == "tight":
+            tag = f"TIGHT (+{headroom:.2f} GiB)"
+        elif st == "uncertain":
+            tag = f"UNCERTAIN ({headroom:.2f} GiB)"
         else:
-            color = "#ef4444"
-            tag = f"INSUFFICIENT ({headroom:.2f} GB)"
-        bars_svg.append(
-            f'<text x="0" y="{y + 15}" fill="#cbd5e1" font-size="12" font-family="monospace">{gid} ({int(vram)}GB)</text>'
-            f'<rect x="95" y="{y}" width="{bar_w}" height="20" rx="5" fill="#1e293b" stroke="#334155"/>'
-            f'<rect x="95" y="{y}" width="{min(req_w, bar_w)}" height="20" rx="5" fill="{color}" opacity="0.88"/>'
-            f'<text x="438" y="{y + 15}" fill="{color}" font-size="12" font-family="monospace">{tag} · {rate:.2f} CU/h</text>'
+            tag = f"INSUFFICIENT ({headroom:.2f} GiB)"
+        rows_html.append(
+            f"""
+            <div style="display:grid;grid-template-columns:minmax(108px,130px) 1fr minmax(180px,260px);gap:10px;align-items:center;padding:6px 0;border-bottom:1px solid {palette['border']};">
+              <div style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;font-weight:700;color:{palette['ink']};">
+                {html_lib.escape(gid)} <span style="color:{palette['muted']};font-weight:500;">({usable:.1f} GiB)</span>
+              </div>
+              <div style="position:relative;height:18px;border-radius:6px;background:{palette['surface_alt']};border:1px solid {palette['border']};overflow:hidden;" role="img" aria-label="{html_lib.escape(gid)} {total_gib:.2f} of {usable:.1f} GiB {html_lib.escape(st)}">
+                <div style="position:absolute;left:0;top:0;bottom:0;width:{cap_pct:.1f}%;border-right:2px dashed {palette['muted']};opacity:0.45;"></div>
+                <div style="position:absolute;left:0;top:0;bottom:0;width:{fill_pct:.1f}%;background:{color};opacity:0.9;border-radius:5px;"></div>
+              </div>
+              <div style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;font-weight:600;color:{color};text-align:right;">
+                {html_lib.escape(tag)} · {html_lib.escape(tf_str)} · {rate:.2f} CU/h
+              </div>
+            </div>
+            """
         )
 
-    rec_label = recommended_gpu or "None (exceeds 96 GB G4)"
-    svg = f"""
-    <div style="background:#0f172a;border:1px solid #1e293b;border-radius:12px;padding:16px;color:#e2e8f0">
-      <div style="font-size:14px;font-weight:600;margin-bottom:10px">
-        Estimated Peak VRAM: <span style="color:#38bdf8">{total_gb:.2f} GB</span>
-        &nbsp;|&nbsp; Recommended GPU: <span style="color:#22c55e">{rec_label}</span>
-        &nbsp;|&nbsp; LoRA Trainable: <span style="color:#a78bfa">{trainable_params:,}</span>
-        (Reduction {reduction_pct:.2f}% vs targeted projections, Adapter {adapter_mib:.2f} MiB, α/r = {scaling:.2f})
+    card_html = f"""
+    <section aria-label="GPU VRAM Compatibility Summary" style="background:{palette['surface']};border:1px solid {palette['border']};border-radius:12px;padding:16px;color:{palette['ink']};">
+      <div style="display:flex;flex-wrap:wrap;gap:14px;align-items:baseline;font-size:14px;font-weight:600;margin-bottom:12px;">
+        <span>Peak VRAM: <strong style="color:{palette['info']};font-variant-numeric:tabular-nums;">{total_gib:.4f} GiB</strong></span>
+        <span>Recommended: <strong style="color:{palette['ok']};">{html_lib.escape(rec_label)}</strong></span>
+        <span>LoRA Trainable: <strong style="color:{palette['accent']};font-variant-numeric:tabular-nums;">{trainable_params:,}</strong>
+          <span style="color:{palette['muted']};font-weight:500;">({ratio_total_pct:.4f}% model / {ratio_target_pct:.4f}% targets, {adapter_mib:.2f} MiB, s(r)={scaling:.4f})</span>
+        </span>
       </div>
-      <svg width="100%" viewBox="0 0 700 210" xmlns="http://www.w3.org/2000/svg">
-        {''.join(bars_svg)}
-      </svg>
-    </div>
+      <div style="font-size:12px;color:{palette['muted']};margin-bottom:8px;">
+        Model: <code>{html_lib.escape(spec['model_id'])}</code> ({spec['total_model_params']:,} params) · Modules ({len(res['modules'])}): <code>{html_lib.escape(', '.join(res['modules']))}</code>
+      </div>
+      <div>{''.join(rows_html)}</div>
+    </section>
     """
+
+    kv_note = (
+        f"Exact GQA KV ({vram['kv_cache_bytes']:,} B = {vram['kv_cache_gib']:.6f} GiB)"
+        if m_key == "inference"
+        else (vram["training_kv_disabled_note"] or "use_cache=False -> KV = 0.00 GiB")
+    )
+    grad_note = (
+        "Exact adapter FP32 gradients (`4 B × trainable_params / 2³⁰`)"
+        if m_key == "lora"
+        else (
+            "Native FP32 full gradients (`4 B/param`, 16 B/param total state)"
+            if (m_key == "full" and q_key == "fp32")
+            else ("Mixed-precision full gradients (`2 B/param`)" if m_key == "full" else "Inference only (`0`)")
+        )
+    )
+    opt_note = (
+        "Exact adapter AdamW moments (`8 B × trainable_params / 2³⁰`)"
+        if m_key == "lora"
+        else (
+            "Native FP32 AdamW moments (`8 B/param`, no duplicate master)"
+            if (m_key == "full" and q_key == "fp32")
+            else ("FP32 master + AdamW moments (`12 B/param`)" if m_key == "full" else "Inference only (`0`)")
+        )
+    )
 
     breakdown_md = mo.md(
         f"""
-        | Component | Memory (GB) | Formula Note |
+        | {'组件' if is_zh else 'Component'} | {'显存 (GiB)' if is_zh else 'Memory (GiB)'} | {'公式与证据说明' if is_zh else 'Formula & Evidence Note'} |
         |---|---:|---|
-        | Base Weights (`{q_key.upper()}`) | **{weights_gb:.2f}** | `params_b × {bytes_per_param} B/param` |
-        | KV Cache (`seq={seq}`, `bs={bs}`) | **{kv_cache_gb:.2f}** | GQA-adjusted heuristic scaling with `√(params_b/7)` |
-        | Gradients (`{m_key}`) | **{gradients_gb:.2f}** | Adapter-only gradients in LoRA mode |
-        | Optimizer States (AdamW) | **{optimizer_gb:.2f}** | 8 B/param FP32 moments (full) vs adapter-only (LoRA) |
-        | Activations & CUDA Workspace | **{activations_gb:.2f}** | Gradient-checkpointed activation + CUDA context overhead |
-        | **Total Estimated VRAM** | **{total_gb:.2f} GB** | **Recommended GPU: `{rec_label}`** |
+        | Base Weights (`{q_key.upper()}`) | **{vram['weights_gib']:.4f}** | `total_model_params ({spec['total_model_params']:,}) × b / 2³⁰` (`{vram['weights_evidence']}`) |
+        | KV Cache (`seq={seq_len.value}`, `bs={batch_size.value}`) | **{vram['kv_cache_gib']:.6f}** | {kv_note} |
+        | Gradients (`{m_key}`) | **{vram['gradients_gib']:.4f}** | {grad_note} |
+        | Optimizer States (AdamW) | **{vram['optimizer_gib']:.4f}** | {opt_note} |
+        | Activations & Workspace | **{vram['activations_gib']:.4f}** | Attention activations & CUDA workspace (`> 0` even when KV=0) |
+        | **Total Estimated VRAM** | **{total_gib:.4f} GiB** | **Recommended GPU: `{rec_label}`** |
         """
     )
-    mo.vstack([mo.Html(svg), breakdown_md])
+    mo.vstack([mo.Html(card_html), breakdown_md])
     return
 
 
 @app.cell
-def _(lora_alpha, lora_rank, mo):
-    r_val = lora_rank.value
-    a_val = lora_alpha.value
+def _(lora_alpha, lora_rank, math, mo, rs_lora):
+    r_val = int(lora_rank.value)
+    a_val = float(lora_alpha.value)
+    s_val = a_val / math.sqrt(r_val) if rs_lora.value else a_val / max(r_val, 1)
+    formula = f"\\frac{{{a_val:g}}}{{\\sqrt{{{r_val}}}}}" if rs_lora.value else f"\\frac{{{a_val:g}}}{{{r_val}}}"
     mo.md(
         f"""
-        ### LoRA Update Intuition
+        ### Heterogeneous LoRA / rsLoRA Update
 
-        $$W' = W_0 + \\frac{{\\alpha}}{{r}} \\cdot (B A) = W_0 + \\frac{{{a_val}}}{{{r_val}}} \\cdot (B A)$$
+        $$P_{{\\text{{lora}}}} = \\sum_{{l=1}}^{{L}} \\sum_{{m \\in \\mathcal{{M}}_l}} r_{{lm}} (d_{{\\text{{in}},lm}} + d_{{\\text{{out}},lm}}), \\qquad W' = W_0 + {formula} \\cdot (B A)$$
 
-        - **Targeted projection base parameters** $L \\times M \\times d^2$ stay frozen (often quantized in `NF4`).
-        - **Low-rank factors** $A \\in \\mathbb{{R}}^{{r \\times d}}$ and $B \\in \\mathbb{{R}}^{{d \\times r}}$ cut trainable adapter state memory dramatically (while frozen weights and activations still occupy VRAM).
-        - Effective scaling factor here is **`{a_val / max(r_val, 1):.2f}x`** — raise `alpha` relative to `r` to scale adapter updates without changing adapter size in MiB.
+        - Effective scaling factor $s(r) = \\mathbf{{{s_val:.4f}}}$.
+        - Dual denominators always reported: **trainable / total model params** and **trainable / target layer params**.
         """
     )
     return

@@ -37,7 +37,13 @@ secrets
 node_modules
 frontend/node_modules
 frontend/dist
+frontend/.vite-manifest.json
+**/*.tsbuildinfo
 backend/colab_easy2use/static_dist
+tests/*
+!tests/fixtures/
+tests/fixtures/*
+!tests/fixtures/golden_math_v2.json
 playwright-report
 test-results
 .pytest_cache

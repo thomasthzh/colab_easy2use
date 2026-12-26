@@ -1,34 +1,88 @@
 <!doctype html>
-<html lang="zh-CN" class="dark" data-theme="dark">
+<html lang="zh-CN" class="light" data-theme="light">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-    <meta name="description" content="colab_easy2use — Precision Telemetry Lab & Zero-Waste Colab Compute Cockpit" />
-    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
-    <title>colab_easy2use · Precision Telemetry Lab</title>
+    <meta name="theme-color" id="lab-theme-color" content="#F5F5F3" />
+    <meta
+      name="description"
+      content="colab_easy2use — Precision AI Lab Instrument & Windowed CU Compute Cockpit"
+    />
     <script>
       (function () {
+        var root = document.documentElement;
+        var theme = null;
+        var lang = null;
         try {
-          var savedTheme = localStorage.getItem('colab_theme');
-          var theme = savedTheme === 'light' || savedTheme === 'dark' ? savedTheme : 'dark';
-          var root = document.documentElement;
-          root.classList.remove('dark', 'light');
-          root.classList.add(theme);
-          root.setAttribute('data-theme', theme);
-          root.style.colorScheme = theme;
-          var savedLang = localStorage.getItem('colab_lang');
-          if (savedLang === 'en' || savedLang === 'zh') {
-            root.setAttribute('lang', savedLang === 'en' ? 'en' : 'zh-CN');
-          }
-        } catch (err) {
-          document.documentElement.classList.add('dark');
-          document.documentElement.setAttribute('data-theme', 'dark');
+          var tc = document.cookie.match(/(?:^|;\s*)colab_theme=(dark|light)(?:;|$)/);
+          if (tc) theme = tc[1];
+          var lc = document.cookie.match(/(?:^|;\s*)colab_lang=(zh|en)(?:;|$)/);
+          if (lc) lang = lc[1];
+        } catch (e) {}
+        if (!theme) {
+          try {
+            var lt = localStorage.getItem('colab_theme');
+            if (lt === 'dark' || lt === 'light') theme = lt;
+          } catch (e) {}
         }
+        if (!lang) {
+          try {
+            var ll = localStorage.getItem('colab_lang');
+            if (ll === 'zh' || ll === 'en') lang = ll;
+          } catch (e) {}
+        }
+        theme = theme || 'light';
+        lang = lang || 'zh';
+        root.classList.remove('dark', 'light');
+        root.classList.add(theme);
+        root.setAttribute('data-theme', theme);
+        root.style.colorScheme = theme;
+        root.setAttribute('lang', lang === 'en' ? 'en' : 'zh-CN');
+        var meta = document.getElementById('lab-theme-color');
+        if (meta) meta.setAttribute('content', theme === 'dark' ? '#090A0B' : '#F5F5F3');
+        window.setTimeout(function () {
+          var fb = document.getElementById('lab-boot-timeout');
+          if (fb) fb.style.display = 'block';
+        }, 10000);
       })();
     </script>
+    <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="stylesheet" href="/assets/design-tokens.css" />
+    <link rel="stylesheet" href="/assets/lab-primitives.css" />
+    <title>colab_easy2use · Precision AI Lab</title>
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root">
+      <div
+        id="lab-boot-fallback"
+        style="min-height:100dvh;display:flex;align-items:center;justify-content:center;padding:24px;font-family:var(--font-sans,system-ui,sans-serif);color:var(--text-secondary,#42464F)"
+      >
+        <div style="text-align:center;max-width:360px">
+          <div style="font-size:13px;font-weight:600;color:var(--text-primary,#121316)">
+            colab_easy2use
+          </div>
+          <div style="font-size:12px;margin-top:6px">Loading workspace… / 正在加载工作台…</div>
+          <div id="lab-boot-timeout" style="display:none;margin-top:12px;font-size:12px">
+            <p style="margin:0 0 8px">
+              Application took longer than 10s to initialize. / 应用初始化超时，请刷新重试。
+            </p>
+            <button
+              type="button"
+              onclick="window.location.reload()"
+              style="padding:6px 14px;border-radius:6px;border:1px solid var(--border-control,#676D77);background:var(--bg-surface,#FFF);color:var(--text-primary,#121316);cursor:pointer"
+            >
+              Reload / 刷新页面
+            </button>
+          </div>
+          <noscript>
+            <p style="margin-top:12px;font-size:12px">
+              JavaScript is required to run colab_easy2use. / 请启用 JavaScript 以运行工作台。
+            </p>
+          </noscript>
+        </div>
+      </div>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

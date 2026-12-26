@@ -30,7 +30,17 @@ At startup, `colab_easy2use.auth.plugin.load_auth_plugin()` performs the followi
    - `async def authenticate_ws(self, websocket: WebSocket) -> Principal | None`
 4. Populates safe defaults for optional attributes if omitted (`mode = "plugin"`, `public_paths = ()`, `can_logout = False`).
 
-> **Fail-Closed Startup Guarantee:** If `COLAB_AUTH_PLUGIN` is missing, malformed, unreadable, raises during `register_auth(app, state)`, or returns an object missing either async method, `colab_easy2use` **aborts startup immediately** with `RuntimeError` rather than falling back to `none`.
+> **Fail-Closed Startup Guarantee:** If `COLAB_AUTH_PLUGIN` is missing, malformed, unreadable, raises during `register_auth(app, state)`, lacks `plugin_api_version == "2.0"` (in v2 plugins), or returns an object missing either async method, `colab_easy2use` **aborts startup immediately** with `RuntimeError` rather than falling back to `none`.
+
+### v2.0 / v2.1 Plugin Extensions (`AUTH_PLUGIN_API_VERSION = "2.0"`)
+
+v2 auth plugins may additionally implement:
+- **`Principal` (PII-minimal)**: `id` (opaque stable principal ID), `display_name`, `roles`, `session_jti`, `access_epoch`, `quota_profile: QuotaProfile | None` (`microCU` integer caps). Never serialize `email` or raw `metadata` in public API responses.
+- **`LogoutResult` (Strict Revocation)**: returned by `logout(request, response)` with `ok`, `session_revoked`, `revoked_jti`, safe relative `redirect_url` (single leading `/`), and `federated_supported`. If JTI revocation persistence fails, the endpoint MUST return HTTP `500` (neither backend nor SPA may default a missing `session_revoked` to `true`). Single-device logout revokes ONLY the current `jti` without terminating active GPUs.
+- **`is_principal_active(principal)`**: checked on sensitive paths to reject revoked sessions/epochs immediately.
+- **`resolve_admin_url(principal)` / `get_admin_badge_count(principal)`**: exposed as `admin_url` strictly when `principal.is_admin()` and path passes `is_safe_relative_path()`.
+- **Offline `BackupParticipant` Discovery**: optional offline backup-participant factory discovered by `ops backup --level L2`, `verify-backup`, and `restore` without starting mail, scheduler, or login background services. Coordinates with the persistent restore transaction log (`PREPARED -> ... -> COMMITTED`).
+- **Cookie-First Theme/Lang Parity**: standalone plugin portals MUST follow `Cookie (colab_theme / colab_lang) > localStorage > light / zh` and never emit `Set-Cookie` overrides from proxied tools.
 
 ---
 
@@ -51,9 +61,23 @@ class AuthForbiddenError(Exception):
 class Principal:
     id: str
     roles: frozenset[str] = frozenset({"user"})
-    metadata: dict[str, Any] = field(default_factory=dict)
+    auth_mode: AuthMode = "none"
+    display_name: str | None = None
+    email: str | None = None  # Server-side only; NEVER serialized to SPA DTO
+    session_jti: str | None = None
+    quota_profile: QuotaProfile | None = None  # Carries monotonic access_epoch & integer uCU caps
+    metadata: dict[str, Any] = field(default_factory=dict)  # NEVER auto-serialized to clients
+
+@dataclass(frozen=True)
+class LogoutResult:
+    ok: bool
+    session_revoked: bool
+    revoked_jti: str | None = None
+    redirect_url: str | None = None
+    federated_supported: bool = False
 
 class AuthBackend(Protocol):
+    plugin_api_version: str  # MUST be "2.0" for v2 external plugins
     mode: str
     public_paths: tuple[str, ...]
     can_logout: bool
@@ -63,17 +87,19 @@ class AuthBackend(Protocol):
 
     # Optional hooks & metadata supported by middleware, logout endpoint, SPA, and reverse proxy:
     # def unauthenticated_redirect(self, request: Request) -> str | None: ...
-    # def logout(self, request: Request, response: Response) -> None: ...
+    # def logout(self, request: Request, response: Response) -> LogoutResult | None: ...
     # login_url: str | None
     # sensitive_cookies: tuple[str, ...]
     # sensitive_headers: tuple[str, ...]
+    # csrf_exempt_paths: tuple[str, ...]
 ```
 
 ### Middleware Semantics
 
 | Mechanism | Behavior |
 | :--- | :--- |
-| **Core public paths** | `/api/v1/health/live`, `/api/v1/auth/login`, `/api/v1/auth/logout` are always accessible without auth. |
+| **Core public paths (`CORE_PUBLIC_PATHS`)** | `/api/v1/health/live`, `/health/live`, `/health/ready`, `/api/v1/auth/login`, `/api/v1/auth/logout`, `/auth/login`, `/assets/design-tokens.css`, `/assets/lab-primitives.css`, `/favicon.svg`, and `/favicon-32.png` are always accessible without auth. |
+| **Optional-auth paths (`OPTIONAL_AUTH_PATHS`)** | `/health/protection` and `/api/v1/health/protection` parse the Principal when credentials are present without rejecting anonymous callers, then enforce `principal.is_admin() OR direct_loopback` (`403` for external non-admins). |
 | **Plugin `public_paths`** | Must be a `tuple[str, ...]` of explicit absolute paths strictly for your login flow (e.g. `("/auth/custom/login", "/auth/custom/callback")`). Malformed entries, unrestricted wildcards, `/api/*`, and reverse-proxy prefixes (`/marimo`, `/llama`, `/comfy`, `/webui`, `/files`, `/tb`) are rejected at startup. |
 | **Strict `Principal` enforcement** | `authenticate_http` and `authenticate_ws` MUST return a `Principal` instance (or `None`, or raise `AuthForbiddenError`). Any non-`Principal` return value is rejected fail-closed (`401` / `4401`). |
 | **Optional `unauthenticated_redirect(request)`** | If your backend defines `unauthenticated_redirect(self, request: Request) -> str | None` and returns a URL on an unauthenticated HTTP request, middleware responds with `302 Found`. **Always return `None` for `/api/*` and proxied tool paths** so API clients receive structured JSON `401` errors instead of HTML redirects. |
@@ -113,7 +139,7 @@ from fastapi import FastAPI, Form, Request, Response, WebSocket
 from fastapi.responses import HTMLResponse, RedirectResponse
 from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
 
-from colab_easy2use.auth.base import AuthForbiddenError, Principal
+from colab_easy2use.auth.base import AuthForbiddenError, LogoutResult, Principal
 
 COOKIE_NAME = "colab_custom_auth"
 COOKIE_MAX_AGE_S = 7 * 24 * 3600
@@ -121,6 +147,7 @@ PROXY_PREFIXES = ("/marimo", "/llama", "/comfy", "/webui", "/files", "/tb")
 
 
 class ExternalCookieAuthBackend:
+    plugin_api_version: str = "2.0"
     mode: str = "plugin"
     public_paths: tuple[str, ...] = (
         "/auth/custom/login",
@@ -138,8 +165,8 @@ class ExternalCookieAuthBackend:
         admin_users: set[str],
         secure_cookie: bool,
     ) -> None:
-        if len(secret) < 16:
-            raise ValueError("MY_PLUGIN_COOKIE_SECRET must be at least 16 characters")
+        if len(secret) < 32:
+            raise ValueError("MY_PLUGIN_COOKIE_SECRET must be at least 32 characters")
         if not user_hashes:
             raise ValueError("MY_PLUGIN_USERS_JSON must define at least one user -> salted scrypt hash")
         self._serializer = URLSafeTimedSerializer(secret, salt="colab-custom-auth-v1")
@@ -183,9 +210,15 @@ class ExternalCookieAuthBackend:
     def clear_cookie(self, response: Response) -> None:
         response.delete_cookie(key=COOKIE_NAME, path="/", samesite="lax")
 
-    def logout(self, request: Request, response: Response) -> None:
+    def logout(self, request: Request, response: Response) -> LogoutResult:
         """Invoked automatically by POST /api/v1/auth/logout from the SPA."""
         self.clear_cookie(response)
+        return LogoutResult(
+            ok=True,
+            session_revoked=True,
+            redirect_url="/auth/custom/login",
+            federated_supported=False,
+        )
 
     def _verify_cookie(self, cookies: Mapping[str, str]) -> Principal | None:
         raw = cookies.get(COOKIE_NAME)
@@ -289,10 +322,12 @@ Mount your external plugin read-only into the container so private auth code nev
 ```yaml
 services:
   colab-easy2use:
-    image: colab-easy2use:latest
+    image: colab-easy2use:v2.1
     environment:
       COLAB_AUTH_MODE: "plugin"
       COLAB_AUTH_PLUGIN: "/plugins/custom_auth.py:register_auth"
+      COLAB_SESSION_SECRET: "${COLAB_SESSION_SECRET}"
+      COLAB_PUBLIC_ORIGIN: "https://colab.example.com"
       MY_PLUGIN_COOKIE_SECRET: "${MY_PLUGIN_COOKIE_SECRET}"
       MY_PLUGIN_USERS_JSON: "${MY_PLUGIN_USERS_JSON}"
     volumes:
@@ -312,3 +347,5 @@ Before deploying a custom auth plugin to production, verify:
 4. **Cookie Hardening:** Set `httponly=True`, `samesite="lax"` (or `"strict"`), and `secure=True` behind HTTPS.
 5. **Constant-Time Secret Checks:** Always compare tokens/passcodes with `hmac.compare_digest`.
 6. **Zero Repo Leakage:** Keep plugin source files and `.env` secrets outside the `colab_easy2use` repository.
+7. **250 ms Coordinated L2 Backup Barrier:** External backup participants implementing `acquire_write_barrier(epoch, timeout_ms=250)` must enforce non-null `holder_epoch` ownership, deterministic cancellation cleanup, and zero routine shutdown `PRAGMA wal_checkpoint(TRUNCATE)`.
+8. **HTTP `HEAD` Parity & Theme-Color SSR:** Standalone plugin login/admin routes should support both `GET` and `HEAD` (0-byte body on `HEAD`), consume shared `design-tokens.css`/`lab-primitives.css`, pre-fill `<meta name="theme-color" id="lab-theme-color">` from `colab_theme` Cookie (`#F5F5F3` light default / `#090A0B` dark), and support `COLAB_MAIL_DELIVERY_MODE=sink_only|disabled` for offline testing.

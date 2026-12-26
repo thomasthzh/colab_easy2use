@@ -24,18 +24,24 @@ import time
 import zipfile
 import zlib
 from collections.abc import Awaitable, Callable
+from decimal import Decimal, InvalidOperation
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 from ..config import GPU_BY_ID, Settings
 from .base import (
+    AllocationOutcomeUnknownError,
     AuthError,
     CapacityError,
     ConfigError,
     ExecResult,
+    MalformedInventoryError,
+    MalformedUsageError,
     NotFoundError,
     ProviderError,
     ProviderTimeoutError,
+    ProviderUnavailableError,
+    QuotaExceededError,
     RateLimitError,
     RuntimeAssignment,
     TelemetrySample,
@@ -147,88 +153,261 @@ def redact_sensitive(text: str) -> str:
     return cleaned
 
 
+_AMBIGUOUS_ALLOC_PHRASE_RE = re.compile(
+    r"(?i)(allocation\s+outcome\s+unknown|ambiguous\s+allocation|broken\s*pipe|econnreset|"
+    r"connection\s+(?:reset|closed|aborted|dropped)|remote\s+end\s+closed|"
+    r"unexpected\s+eof|\beof\b|partial\s+assignment)"
+)
+_QUOTA_PHRASE_RE = re.compile(
+    r"(?i)(insufficient\s+compute\s+units|compute\s+unit\s+balance\s+(?:is\s+)?(?:zero|exhausted|insufficient)|usage\s+limit\s+reached|quota\s+exceeded)"
+)
+
+
+def _is_signal_termination(returncode: int) -> bool:
+    """Detect negative POSIX signal exits (e.g. -9/-15) or shell 128+N signal codes (129..192)."""
+    return returncode < 0 or (128 < returncode <= 192)
+
+
+def _has_deterministic_pre_dispatch_error(combined: str) -> bool:
+    """Return True iff CLI output shows a deterministic non-ambiguous pre-dispatch failure."""
+    if _CLI_USAGE_ERROR_RE.search(combined):
+        return True
+    status_match = _HTTP_STATUS_RE.search(combined)
+    if status_match and int(status_match.group(1)) in (401, 403, 404, 429, 503):
+        return True
+    return bool(
+        _AUTH_PHRASE_RE.search(combined)
+        or _QUOTA_PHRASE_RE.search(combined)
+        or _RATE_LIMIT_PHRASE_RE.search(combined)
+        or _CAPACITY_PHRASE_RE.search(combined)
+    )
+
+
+class EvidenceClassifier:
+    """Canonical 10-code CLI error classifier enforcing strict priority:
+    allocation_outcome_unknown > config/auth > timeout > capacity_503 > rate_limit/unavailable.
+    """
+
+    @staticmethod
+    def classify(
+        returncode: int,
+        stdout: str,
+        stderr: str,
+        *,
+        action: str = "cli",
+        timed_out: bool = False,
+        dispatched: bool = False,
+    ) -> ProviderError:
+        combined = redact_sensitive(f"{stderr}\n{stdout}".strip())
+        snippet = combined[:400] if combined else f"{action} exited with code {returncode}"
+
+        # Highest priority (Blueprint §6.4 / P2-02 / BE-P0-12): allocation_outcome_unknown ALWAYS beats 503!
+        if action == "allocate" and (
+            timed_out
+            or dispatched
+            or _is_signal_termination(returncode)
+            or _AMBIGUOUS_ALLOC_PHRASE_RE.search(combined)
+            or _TIMEOUT_PHRASE_RE.search(combined)
+        ):
+            return AllocationOutcomeUnknownError(
+                f"Colab allocation outcome unknown during {action}: {snippet}",
+                details={
+                    "returncode": returncode,
+                    "action": action,
+                    "ambiguous_allocation": True,
+                    "timed_out": timed_out,
+                    "signal_killed": _is_signal_termination(returncode),
+                },
+            )
+
+        if timed_out:
+            return ProviderTimeoutError(
+                f"Colab CLI timed out during {action}: {snippet}",
+                details={"returncode": returncode, "action": action, "timed_out": True},
+            )
+
+        if _CLI_USAGE_ERROR_RE.search(combined):
+            return ConfigError(
+                f"Colab CLI configuration/usage error during {action}: {snippet}",
+                details={"returncode": returncode, "action": action},
+            )
+
+        status_match = _HTTP_STATUS_RE.search(combined)
+        if status_match:
+            code = int(status_match.group(1))
+            if code in (401, 403):
+                return AuthError(
+                    f"Colab authentication failed ({code}) during {action}: {snippet}",
+                    status_code=code,
+                    details={"returncode": returncode, "action": action, "http_status": code},
+                )
+            if code == 429:
+                return RateLimitError(
+                    f"Colab rate limited (429) during {action}: {snippet}",
+                    details={"returncode": returncode, "action": action, "http_status": code},
+                )
+            if code == 503:
+                return CapacityError(
+                    f"Colab GPU capacity unavailable (503) during {action}: {snippet}",
+                    details={"returncode": returncode, "action": action, "http_status": code},
+                )
+            if code == 404:
+                return NotFoundError(
+                    f"Colab resource not found (404) during {action}: {snippet}",
+                    details={"returncode": returncode, "action": action, "http_status": code},
+                )
+
+        if _AUTH_PHRASE_RE.search(combined):
+            status = 403 if "forbidden" in combined.lower() else 401
+            return AuthError(
+                f"Colab authentication failed during {action}: {snippet}",
+                status_code=status,
+                details={"returncode": returncode, "action": action},
+            )
+        if _QUOTA_PHRASE_RE.search(combined):
+            return QuotaExceededError(
+                f"Colab Compute Unit quota exceeded during {action}: {snippet}",
+                details={"returncode": returncode, "action": action},
+            )
+        if _RATE_LIMIT_PHRASE_RE.search(combined):
+            return RateLimitError(
+                f"Colab rate limited during {action}: {snippet}",
+                details={"returncode": returncode, "action": action},
+            )
+        if _TIMEOUT_PHRASE_RE.search(combined):
+            return ProviderTimeoutError(
+                f"Colab CLI request timed out during {action}: {snippet}",
+                details={
+                    "returncode": returncode,
+                    "action": action,
+                    "ambiguous_allocation": action == "allocate",
+                },
+            )
+        if _CAPACITY_PHRASE_RE.search(combined):
+            return CapacityError(
+                f"Colab GPU capacity unavailable during {action}: {snippet}",
+                details={"returncode": returncode, "action": action},
+            )
+        if _NOT_FOUND_PHRASE_RE.search(combined):
+            return NotFoundError(
+                f"Colab resource not found during {action}: {snippet}",
+                details={"returncode": returncode, "action": action},
+            )
+        if action == "terminate":
+            return TerminationError(
+                f"Failed to confirm Colab runtime termination: {snippet}",
+                details={"returncode": returncode, "action": action},
+            )
+        return ProviderUnavailableError(
+            f"Colab CLI error during {action}: {snippet}",
+            details={"returncode": returncode, "action": action},
+        )
+
+
 def classify_cli_error(
     returncode: int,
     stdout: str,
     stderr: str,
     *,
     action: str = "cli",
+    timed_out: bool = False,
+    dispatched: bool = False,
 ) -> ProviderError:
-    """Classify CLI errors strictly: CLI usage errors & HTTP status codes first, bounded phrases next."""
-    combined = redact_sensitive(f"{stderr}\n{stdout}".strip())
-    snippet = combined[:400] if combined else f"{action} exited with code {returncode}"
-
-    if _CLI_USAGE_ERROR_RE.search(combined):
-        return ConfigError(
-            f"Colab CLI configuration/usage error during {action}: {snippet}",
-            details={"returncode": returncode, "action": action},
-        )
-
-    status_match = _HTTP_STATUS_RE.search(combined)
-    if status_match:
-        code = int(status_match.group(1))
-        if code in (401, 403):
-            return AuthError(
-                f"Colab authentication failed ({code}) during {action}: {snippet}",
-                status_code=code,
-                details={"returncode": returncode, "action": action, "http_status": code},
-            )
-        if code == 429:
-            return RateLimitError(
-                f"Colab rate limited (429) during {action}: {snippet}",
-                details={"returncode": returncode, "action": action, "http_status": code},
-            )
-        if code == 503:
-            return CapacityError(
-                f"Colab GPU capacity unavailable (503) during {action}: {snippet}",
-                details={"returncode": returncode, "action": action, "http_status": code},
-            )
-        if code == 404:
-            return NotFoundError(
-                f"Colab resource not found (404) during {action}: {snippet}",
-                details={"returncode": returncode, "action": action, "http_status": code},
-            )
-
-    if _AUTH_PHRASE_RE.search(combined):
-        status = 403 if "forbidden" in combined.lower() else 401
-        return AuthError(
-            f"Colab authentication failed during {action}: {snippet}",
-            status_code=status,
-            details={"returncode": returncode, "action": action},
-        )
-    if _RATE_LIMIT_PHRASE_RE.search(combined):
-        return RateLimitError(
-            f"Colab rate limited during {action}: {snippet}",
-            details={"returncode": returncode, "action": action},
-        )
-    if _TIMEOUT_PHRASE_RE.search(combined):
-        return ProviderTimeoutError(
-            f"Colab CLI request timed out during {action}: {snippet}",
-            details={
-                "returncode": returncode,
-                "action": action,
-                "ambiguous_allocation": action == "allocate",
-            },
-        )
-    if _CAPACITY_PHRASE_RE.search(combined):
-        return CapacityError(
-            f"Colab GPU capacity unavailable during {action}: {snippet}",
-            details={"returncode": returncode, "action": action},
-        )
-    if _NOT_FOUND_PHRASE_RE.search(combined):
-        return NotFoundError(
-            f"Colab resource not found during {action}: {snippet}",
-            details={"returncode": returncode, "action": action},
-        )
-    if action == "terminate":
-        return TerminationError(
-            f"Failed to confirm Colab runtime termination: {snippet}",
-            details={"returncode": returncode, "action": action},
-        )
-    return ProviderError(
-        f"Colab CLI error during {action}: {snippet}",
-        details={"returncode": returncode, "action": action},
+    """Classify CLI errors strictly via EvidenceClassifier (10 canonical diag codes)."""
+    return EvidenceClassifier.classify(
+        returncode,
+        stdout,
+        stderr,
+        action=action,
+        timed_out=timed_out,
+        dispatched=dispatched,
     )
+
+
+def parse_strict_decimal_scalar(raw: object, *, field_name: str = "balance", allow_negative: bool = False) -> Decimal:
+    """Strict whole-value Decimal parser rejecting bool, None, NaN, Infinity, commas, or trailing garbage."""
+    if isinstance(raw, bool) or raw is None:
+        raise MalformedUsageError(f"malformed_usage: boolean or null {field_name} rejected")
+    if isinstance(raw, (dict, list, tuple, set)):
+        raise MalformedUsageError(f"malformed_usage: structured {field_name} rejected")
+    text = str(raw).strip()
+    if not text or "," in text or "\n" in text or "\r" in text or any(ch.isspace() for ch in text):
+        raise MalformedUsageError(f"malformed_usage: invalid raw {field_name} {raw!r}")
+    try:
+        val = Decimal(text)
+    except InvalidOperation as exc:
+        raise MalformedUsageError(f"malformed_usage: non-decimal {field_name} {raw!r}") from exc
+    if not val.is_finite():
+        raise MalformedUsageError(f"malformed_usage: non-finite {field_name} {raw!r}")
+    if not allow_negative and val < Decimal("0"):
+        raise MalformedUsageError(f"malformed_usage: negative {field_name} {raw!r}")
+    return val
+
+
+class ProtocolParser:
+    """Strict protocol parser for `colab usage`, `colab sessions`, and `nvidia-smi`."""
+
+    @staticmethod
+    def parse_decimal_balance(raw: object) -> Decimal:
+        return parse_strict_decimal_scalar(raw, field_name="balance", allow_negative=False)
+
+    @staticmethod
+    def parse_usage(stdout: str) -> UsageInfo:
+        return parse_cli_usage_output(stdout)
+
+    @staticmethod
+    def parse_sessions(stdout: str) -> list[RuntimeAssignment]:
+        return parse_cli_sessions_output(stdout)
+
+    @staticmethod
+    def parse_telemetry(stdout: str) -> TelemetrySample | None:
+        return parse_nvidia_smi_csv(stdout)
+
+
+class ProcessRunner:
+    """Chunked async stream reader (16-32 KiB chunks) handling >70 KiB single lines without LimitOverrunError."""
+
+    DEFAULT_CHUNK_SIZE: int = 16_384
+    DEFAULT_MAX_STREAM_BYTES: int = 16 * 1024 * 1024
+
+    @classmethod
+    async def read_stream_chunked(
+        cls,
+        stream: asyncio.StreamReader,
+        *,
+        on_line: Callable[[str], Awaitable[None]] | None = None,
+        chunk_size: int = DEFAULT_CHUNK_SIZE,
+        max_bytes: int = DEFAULT_MAX_STREAM_BYTES,
+    ) -> list[str]:
+        buf = bytearray()
+        lines: list[str] = []
+        total = 0
+        eff_chunk = max(4096, min(32_768, int(chunk_size)))
+        while True:
+            chunk = await stream.read(eff_chunk)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ProviderUnavailableError(
+                    f"CLI output exceeded safety cap ({max_bytes} bytes)"
+                )
+            buf.extend(chunk)
+            while True:
+                nl = buf.find(b"\n")
+                if nl == -1:
+                    break
+                decoded = bytes(buf[:nl]).decode("utf-8", errors="replace").rstrip("\r")
+                del buf[: nl + 1]
+                lines.append(decoded)
+                if on_line is not None:
+                    await on_line(decoded)
+        if buf:
+            decoded = bytes(buf).decode("utf-8", errors="replace").rstrip("\r")
+            lines.append(decoded)
+            if on_line is not None:
+                await on_line(decoded)
+        return lines
 
 
 def parse_nvidia_smi_csv(output: str) -> TelemetrySample | None:
@@ -263,35 +442,42 @@ def parse_nvidia_smi_csv(output: str) -> TelemetrySample | None:
 
 
 def parse_cli_usage_output(stdout: str) -> UsageInfo:
-    """Strictly parse `colab usage` output (google-colab-cli 0.8.1 text or JSON)."""
+    """Strictly parse `colab usage` output using exact Decimal validation (rejects bool/NaN/comma truncation)."""
     text = (stdout or "").strip()
     if not text:
-        raise ProviderError("Empty output from `colab usage`", code="malformed_usage")
+        raise MalformedUsageError("Empty output from `colab usage`")
 
     if text.startswith("{"):
         try:
             data = json.loads(text)
         except json.JSONDecodeError as exc:
-            raise ProviderError(
-                f"Malformed JSON from `colab usage`: {exc}", code="malformed_usage"
+            raise MalformedUsageError(
+                f"Malformed JSON from `colab usage`: {exc}"
             ) from exc
         if not isinstance(data, dict) or (
             "balance" not in data and "compute_units" not in data
         ):
-            raise ProviderError(
-                "Missing balance field in `colab usage` JSON", code="malformed_usage"
-            )
-        bal = float(data.get("balance", data.get("compute_units")))
-        rate_val = float(data.get("rate_per_hour", 0.0))
-        if not math.isfinite(bal) or not math.isfinite(rate_val):
-            raise ProviderError(
-                "Non-finite numeric value in `colab usage` JSON", code="malformed_usage"
+            raise MalformedUsageError("Missing balance field in `colab usage` JSON")
+        raw_bal = data["balance"] if "balance" in data else data["compute_units"]
+        bal_dec = parse_strict_decimal_scalar(raw_bal, field_name="balance", allow_negative=True)
+        raw_rate = data.get("rate_per_hour", 0)
+        rate_dec = parse_strict_decimal_scalar(raw_rate, field_name="rate_per_hour", allow_negative=False)
+        raw_active = data.get("active_assignments", 0)
+        if isinstance(raw_active, bool) or not isinstance(raw_active, int) or raw_active < 0:
+            raise MalformedUsageError(
+                f"malformed_usage: invalid active_assignments {raw_active!r}"
             )
         return UsageInfo(
-            balance=round(bal, 4),
-            rate_per_hour=round(max(0.0, rate_val), 4),
-            active_assignments=int(data.get("active_assignments", 0)),
+            balance=round(float(bal_dec), 4),
+            rate_per_hour=round(float(rate_dec), 4),
+            active_assignments=int(raw_active),
             updated_at=now_ms(),
+        )
+
+    # Reject comma-formatted thousands truncation like "1,000.00" (fail closed -> malformed_usage)
+    if re.search(r"[0-9],[0-9]{3}", text):
+        raise MalformedUsageError(
+            "malformed_usage: comma-grouped number in `colab usage` output rejected"
         )
 
     bal_match = re.search(
@@ -300,25 +486,30 @@ def parse_cli_usage_output(stdout: str) -> UsageInfo:
         text,
     )
     if not bal_match:
-        raise ProviderError(
-            f"Unable to parse Compute Unit balance from `colab usage`: {redact_sensitive(text[:200])}",
-            code="malformed_usage",
+        raise MalformedUsageError(
+            f"Unable to parse Compute Unit balance from `colab usage`: {redact_sensitive(text[:200])}"
         )
-    balance = float(bal_match.group(1) or bal_match.group(2))
+    bal_token = bal_match.group(1) or bal_match.group(2)
+    bal_dec = parse_strict_decimal_scalar(bal_token, field_name="balance", allow_negative=True)
+
     rate_match = re.search(
         r"(?i)(?:usage\s+rate|rate|burn)[^0-9+\-\n]*([+-]?[0-9]+(?:\.[0-9]+)?)|([+-]?[0-9]+(?:\.[0-9]+)?)\s*(?:CU/h(?:r)?|/hr|per\s+hour)\b",
         text,
     )
-    rate = float(rate_match.group(1) or rate_match.group(2)) if rate_match else 0.0
-    if not math.isfinite(balance) or not math.isfinite(rate):
-        raise ProviderError(
-            "Non-finite numeric value from `colab usage`", code="malformed_usage"
+    rate_dec = (
+        parse_strict_decimal_scalar(
+            rate_match.group(1) or rate_match.group(2),
+            field_name="rate_per_hour",
+            allow_negative=False,
         )
+        if rate_match
+        else Decimal("0")
+    )
     assign_match = re.search(r"(?i)(?:active\s+(?:sessions?|assignments?))[^0-9\n]*([0-9]+)", text)
     active = int(assign_match.group(1)) if assign_match else 0
     return UsageInfo(
-        balance=round(balance, 4),
-        rate_per_hour=round(max(0.0, rate), 4),
+        balance=round(float(bal_dec), 4),
+        rate_per_hour=round(float(rate_dec), 4),
         active_assignments=active,
         updated_at=now_ms(),
     )
@@ -1415,6 +1606,204 @@ def validate_workload_archive(archive_bytes: bytes, *, job_type: str) -> tuple[b
     return True, "ok"
 
 
+def build_lora_training_overrides(
+    payload: dict[str, Any],
+    *,
+    output_dir: str,
+    model: str = "",
+) -> dict[str, Any]:
+    """Translate full v2 ExperimentSpec / JobPayload hyperparameters into LLaMA-Factory config keys.
+
+    Losslessly preserves: model, finetuning_type (lora|full), lora_rank, fractional lora_alpha,
+    rs_lora (use_rslora), target_modules (lora_target), quant (quantization_bit + bf16/fp16/fp32),
+    seq_len (cutoff_len), batch_size (per_device_train_batch_size), gradient_accumulation_steps,
+    learning_rate, num_epochs, lora_dropout, and use_cache=False.
+    """
+    raw_ft = str(
+        payload.get("finetuning_type")
+        or payload.get("training_mode")
+        or payload.get("mode")
+        or payload.get("task_type")
+        or "lora"
+    ).strip().lower()
+    is_full_ft = raw_ft in {"full", "full_finetune"}
+    finetuning_type = "full" if is_full_ft else "lora"
+
+    lora_rank = int(payload.get("lora_rank") or payload.get("rank") or 16)
+    raw_alpha = payload.get("lora_alpha") if payload.get("lora_alpha") is not None else payload.get("alpha")
+    if raw_alpha is not None:
+        alpha_f = float(raw_alpha)
+        lora_alpha: int | float = int(alpha_f) if alpha_f.is_integer() else alpha_f
+    else:
+        lora_alpha = lora_rank * 2
+    epochs = float(payload.get("num_epochs") or payload.get("epochs") or payload.get("num_train_epochs") or 3.0)
+    lr = float(payload.get("learning_rate") or 2e-4)
+    rs_lora = bool(payload.get("rs_lora", payload.get("use_rslora", False)))
+    seq_len = int(payload.get("seq_len") or payload.get("cutoff_len") or 2048)
+    batch_size = int(payload.get("batch_size") or payload.get("per_device_train_batch_size") or 2)
+    grad_accum = int(payload.get("gradient_accumulation_steps") or 4)
+    raw_targets = payload.get("target_modules") or payload.get("lora_target")
+    if isinstance(raw_targets, (list, tuple)):
+        lora_target = ",".join(str(m).strip() for m in raw_targets if str(m).strip()) or "q_proj,k_proj,v_proj,o_proj"
+    elif isinstance(raw_targets, str) and raw_targets.strip():
+        lora_target = raw_targets.strip()
+    else:
+        lora_target = "q_proj,k_proj,v_proj,o_proj"
+    quant = str(payload.get("quant") or ("bf16" if is_full_ft else "nf4")).strip().lower()
+
+    overrides: dict[str, Any] = {
+        "stage": "sft",
+        "do_train": True,
+        "finetuning_type": finetuning_type,
+        "output_dir": output_dir,
+        "overwrite_output_dir": True,
+        "cutoff_len": seq_len,
+        "per_device_train_batch_size": batch_size,
+        "gradient_accumulation_steps": grad_accum,
+        "num_train_epochs": epochs,
+        "learning_rate": lr,
+        "use_cache": False,
+    }
+    if not is_full_ft:
+        overrides["lora_rank"] = lora_rank
+        overrides["lora_alpha"] = lora_alpha
+        overrides["use_rslora"] = rs_lora
+        overrides["lora_target"] = lora_target
+        if payload.get("lora_dropout") is not None:
+            overrides["lora_dropout"] = float(payload["lora_dropout"])
+    if model:
+        overrides["model_name_or_path"] = model
+    if not is_full_ft and quant in {"nf4", "int4", "q4", "fp4"}:
+        overrides["quantization_bit"] = 4
+        overrides["quantization_method"] = "bitsandbytes"
+        overrides["bf16"] = False
+        overrides["fp16"] = True
+    elif not is_full_ft and quant in {"int8", "fp8"}:
+        overrides["quantization_bit"] = 8
+        overrides["quantization_method"] = "bitsandbytes"
+    elif quant == "bf16":
+        overrides["bf16"] = True
+        overrides["fp16"] = False
+    elif quant == "fp16":
+        overrides["fp16"] = True
+        overrides["bf16"] = False
+    elif quant == "fp32":
+        overrides["bf16"] = False
+        overrides["fp16"] = False
+    return overrides
+
+
+def build_lora_cli_args(
+    cli: str,
+    overrides: dict[str, Any],
+    *,
+    dataset_dir: str | None = None,
+    dataset_info_name: str | None = None,
+) -> list[str]:
+    """Build explicit `llamafactory-cli train` CLI args mirroring ALL ExperimentSpec overrides."""
+    ft_type = str(overrides.get("finetuning_type", "lora"))
+    args: list[str] = [
+        cli,
+        "train",
+        "--model_name_or_path",
+        str(overrides.get("model_name_or_path") or ""),
+        "--stage",
+        str(overrides.get("stage", "sft")),
+        "--do_train",
+        "true",
+        "--finetuning_type",
+        ft_type,
+    ]
+    if ft_type != "full":
+        args.extend(
+            [
+                "--lora_rank",
+                str(overrides["lora_rank"]),
+                "--lora_alpha",
+                str(overrides["lora_alpha"]),
+                "--use_rslora",
+                "true" if overrides.get("use_rslora") else "false",
+                "--lora_target",
+                str(overrides["lora_target"]),
+            ]
+        )
+        if overrides.get("lora_dropout") is not None:
+            args.extend(["--lora_dropout", str(overrides["lora_dropout"])])
+    args.extend(
+        [
+            "--cutoff_len",
+            str(overrides["cutoff_len"]),
+            "--per_device_train_batch_size",
+            str(overrides["per_device_train_batch_size"]),
+            "--gradient_accumulation_steps",
+            str(overrides["gradient_accumulation_steps"]),
+            "--num_train_epochs",
+            str(overrides["num_train_epochs"]),
+            "--learning_rate",
+            str(overrides["learning_rate"]),
+            "--output_dir",
+            str(overrides["output_dir"]),
+            "--overwrite_output_dir",
+            "true",
+        ]
+    )
+    if overrides.get("quantization_bit") is not None:
+        args.extend(["--quantization_bit", str(overrides["quantization_bit"])])
+    if overrides.get("bf16"):
+        args.extend(["--bf16", "true"])
+    elif overrides.get("fp16"):
+        args.extend(["--fp16", "true"])
+    if dataset_dir and dataset_info_name:
+        args.extend(["--dataset_dir", dataset_dir, "--dataset", dataset_info_name])
+    return args
+
+
+def patch_comfy_workflow(
+    workflow: dict[str, Any], payload: dict[str, Any]
+) -> dict[str, Any]:
+    """Inject payload hyperparameters (`steps`, `cfg`, `seed`, `width`, `height`, `frames`, `batch_size`)
+    into matching ComfyUI workflow graph nodes before submitting to `/prompt` (BE-P0-15)."""
+    patched: dict[str, Any] = json.loads(json.dumps(workflow))
+    steps = payload.get("steps") if payload.get("steps") is not None else payload.get("diffusion_steps")
+    cfg = payload.get("cfg") if payload.get("cfg") is not None else payload.get("diffusion_cfg")
+    seed = payload.get("seed") if payload.get("seed") is not None else payload.get("diffusion_seed")
+    width = payload.get("width") if payload.get("width") is not None else payload.get("diffusion_width")
+    height = payload.get("height") if payload.get("height") is not None else payload.get("diffusion_height")
+    frames = payload.get("frames") if payload.get("frames") is not None else payload.get("diffusion_frames")
+    batch_size = payload.get("batch_size")
+
+    for node in patched.values():
+        if not isinstance(node, dict):
+            continue
+        cls_name = str(node.get("class_type") or "")
+        inputs = node.get("inputs")
+        if not isinstance(inputs, dict):
+            continue
+        if cls_name in {"KSampler", "KSamplerAdvanced", "SamplerCustom", "SamplerCustomAdvanced"} or "Sampler" in cls_name:
+            if steps is not None and ("steps" in inputs or cls_name in {"KSampler", "KSamplerAdvanced"}):
+                inputs["steps"] = int(steps)
+            if cfg is not None and ("cfg" in inputs or cls_name in {"KSampler", "KSamplerAdvanced"}):
+                inputs["cfg"] = float(cfg)
+            if seed is not None:
+                if "noise_seed" in inputs:
+                    inputs["noise_seed"] = int(seed)
+                elif "seed" in inputs or cls_name == "KSampler":
+                    inputs["seed"] = int(seed)
+        if "Latent" in cls_name:
+            if width is not None and "width" in inputs:
+                inputs["width"] = int(width)
+            if height is not None and "height" in inputs:
+                inputs["height"] = int(height)
+            if frames is not None:
+                if "length" in inputs:
+                    inputs["length"] = int(frames)
+                elif "frames" in inputs:
+                    inputs["frames"] = int(frames)
+            if batch_size is not None and "batch_size" in inputs:
+                inputs["batch_size"] = int(batch_size)
+    return patched
+
+
 class CliColabProvider:
     """Real Google Colab provider aligned with `google-colab-cli 0.8.1` contracts."""
 
@@ -1509,27 +1898,17 @@ class CliColabProvider:
 
         try:
             if on_stdout_line is not None and proc.stdout is not None and proc.stderr is not None:
-                out_lines: list[str] = []
-                err_lines: list[str] = []
+                async def _emit_out(line: str) -> None:
+                    await on_stdout_line(line)
 
-                async def _drain_pipe(
-                    stream: asyncio.StreamReader,
-                    bucket: list[str],
-                    prefix: str = "",
-                ) -> None:
-                    while True:
-                        line_b = await stream.readline()
-                        if not line_b:
-                            break
-                        decoded = line_b.decode("utf-8", errors="replace").rstrip("\r\n")
-                        bucket.append(decoded)
-                        await on_stdout_line(f"{prefix}{decoded}" if prefix else decoded)
+                async def _emit_err(line: str) -> None:
+                    await on_stdout_line(f"[stderr] {line}")
 
                 async def _drain_both() -> tuple[str, str]:
                     assert proc.stdout is not None and proc.stderr is not None
-                    await asyncio.gather(
-                        _drain_pipe(proc.stdout, out_lines, ""),
-                        _drain_pipe(proc.stderr, err_lines, "[stderr] "),
+                    out_lines, err_lines = await asyncio.gather(
+                        ProcessRunner.read_stream_chunked(proc.stdout, on_line=_emit_out),
+                        ProcessRunner.read_stream_chunked(proc.stderr, on_line=_emit_err),
                     )
                     await proc.wait()
                     return (
@@ -1546,12 +1925,21 @@ class CliColabProvider:
                 stderr = stderr_b.decode("utf-8", errors="replace")
         except asyncio.TimeoutError as exc:
             await asyncio.shield(_kill_tree_and_reap())
+            if action == "allocate":
+                raise AllocationOutcomeUnknownError(
+                    f"Colab CLI timed out after {effective_timeout:.1f}s during allocate; verify runtime inventory before retrying",
+                    details={
+                        "action": action,
+                        "timeout_s": effective_timeout,
+                        "ambiguous_allocation": True,
+                    },
+                ) from exc
             raise ProviderTimeoutError(
                 f"Colab CLI timed out after {effective_timeout:.1f}s during {action}",
                 details={
                     "action": action,
                     "timeout_s": effective_timeout,
-                    "ambiguous_allocation": action == "allocate",
+                    "ambiguous_allocation": False,
                 },
             ) from exc
         except BaseException:
@@ -1619,7 +2007,20 @@ class CliColabProvider:
             args, action="allocate", timeout_s=self.settings.allocate_timeout_s
         )
         if res.exit_code != 0:
-            raise classify_cli_error(res.exit_code, res.stdout, res.stderr, action="allocate")
+            combined_out = redact_sensitive(f"{res.stderr}\n{res.stdout}".strip())
+            is_deterministic_pre = (
+                not _is_signal_termination(res.exit_code)
+                and not _AMBIGUOUS_ALLOC_PHRASE_RE.search(combined_out)
+                and not _TIMEOUT_PHRASE_RE.search(combined_out)
+                and _has_deterministic_pre_dispatch_error(combined_out)
+            )
+            raise classify_cli_error(
+                res.exit_code,
+                res.stdout,
+                res.stderr,
+                action="allocate",
+                dispatched=not is_deterministic_pre,
+            )
 
         provider_id: str | None = None
         endpoint: str | None = None
@@ -1926,9 +2327,15 @@ class CliColabProvider:
             cmd = f"python3 -c {shlex.quote(py_code)}"
 
         elif job_type == "lora_finetune":
-            model = str(payload.get("model") or payload.get("command_or_target") or "").strip()
+            model = str(
+                payload.get("model")
+                or payload.get("model_id")
+                or payload.get("command_or_target")
+                or ""
+            ).strip()
             config_path = str(payload.get("config_path") or "").strip()
-            if not model and not config_path:
+            inline_yaml = str(payload.get("llamafactory_yaml") or "").strip()
+            if not model and not config_path and not inline_yaml:
                 raise ConfigError("lora_finetune job requires payload.model or payload.config_path")
 
             remote_dataset_shell_path = ""
@@ -1955,12 +2362,10 @@ class CliColabProvider:
                 finally:
                     tmp_ds_path.unlink(missing_ok=True)
 
-            lora_rank = int(payload.get("lora_rank") or payload.get("rank") or 16)
-            raw_alpha = payload.get("lora_alpha") if payload.get("lora_alpha") is not None else payload.get("alpha")
-            lora_alpha = int(round(float(raw_alpha))) if raw_alpha is not None else (lora_rank * 2)
-            epochs = float(payload.get("epochs") or payload.get("num_train_epochs") or 3.0)
-            lr = float(payload.get("learning_rate") or 2e-4)
             output_dir = f"/content/colab_easy2use/outputs/{job_id}"
+            overrides_dict = build_lora_training_overrides(
+                payload, output_dir=output_dir, model=model
+            )
             manifest_shell_path = f"{output_dir}/artifact_manifest.json"
             remote_artifact_path = f"content/colab_easy2use/outputs/{job_id}/adapter_artifacts.tar.gz"
             archive_shell_path = f"/{remote_artifact_path}"
@@ -1968,23 +2373,9 @@ class CliColabProvider:
             artifact_required = True
             artifact_archive_required = True
 
-            overrides_dict: dict[str, Any] = {
-                "output_dir": output_dir,
-                "overwrite_output_dir": True,
-            }
-            if model:
-                overrides_dict["model_name_or_path"] = model
-            if ("lora_rank" in payload) or ("rank" in payload):
-                overrides_dict["lora_rank"] = lora_rank
-            if ("lora_alpha" in payload) or ("alpha" in payload):
-                overrides_dict["lora_alpha"] = lora_alpha
-            if ("epochs" in payload) or ("num_train_epochs" in payload):
-                overrides_dict["num_train_epochs"] = epochs
-            if "learning_rate" in payload:
-                overrides_dict["learning_rate"] = lr
-
             # Pinned LLaMA-Factory parser.py:55-70 ONLY loads YAML config when supplied as the SOLE arg!
-            # Pack ALL real trained adapter/checkpoint files + manifest into a durable .tar.gz bundle (Product P0-02!)
+            # Losslessly inject ALL v2 ExperimentSpec hyperparams (finetuning_type, lora_rank, fractional
+            # lora_alpha, use_rslora, lora_target, quantization_bit stripping on bf16/fp16/fp32, jsonl columns).
             py_code = "\n".join(
                 [
                     "import hashlib, json, pathlib, shutil, subprocess, sys, tarfile",
@@ -1992,6 +2383,7 @@ class CliColabProvider:
                     "if not cli:",
                     "    sys.exit('llamafactory-cli not installed on runtime')",
                     f"cfg = {json.dumps(config_path)}",
+                    f"inline_yaml = {json.dumps(inline_yaml)}",
                     f"model = {json.dumps(model)}",
                     f"ds_path = {json.dumps(remote_dataset_shell_path)}",
                     f"ds_name = {json.dumps(dataset_name)}",
@@ -2008,10 +2400,39 @@ class CliColabProvider:
                     "    entry = {'file_name': pathlib.Path(ds_path).name}",
                     "    if ds_fmt == 'sharegpt':",
                     "        entry['formatting'] = 'sharegpt'",
+                    "    elif ds_fmt == 'jsonl':",
+                    "        first_obj = None",
+                    "        for raw_ln in pathlib.Path(ds_path).read_text(encoding='utf-8').splitlines():",
+                    "            if raw_ln.strip():",
+                    "                try:",
+                    "                    first_obj = json.loads(raw_ln)",
+                    "                except Exception:",
+                    "                    first_obj = None",
+                    "                break",
+                    "        if isinstance(first_obj, dict):",
+                    "            if 'messages' in first_obj:",
+                    "                entry['formatting'] = 'sharegpt'",
+                    "                entry['columns'] = {'messages': 'messages'}",
+                    "            elif 'conversations' in first_obj:",
+                    "                entry['formatting'] = 'sharegpt'",
+                    "                entry['columns'] = {'messages': 'conversations'}",
+                    "            elif 'instruction' in first_obj:",
+                    "                entry['formatting'] = 'alpaca'",
+                    "            elif 'prompt' in first_obj and 'response' in first_obj:",
+                    "                entry['columns'] = {'prompt': 'prompt', 'response': 'response'}",
+                    "            elif 'text' in first_obj:",
+                    "                entry['columns'] = {'prompt': 'text'}",
                     "    pathlib.Path(ds_dir, 'dataset_info.json').write_text(json.dumps({ds_info_name: entry}), encoding='utf-8')",
-                    "if cfg:",
+                    "if cfg or inline_yaml:",
                     "    import yaml",
-                    "    base_cfg = yaml.safe_load(pathlib.Path(cfg).read_text(encoding='utf-8')) or {}",
+                    "    base_cfg = yaml.safe_load(pathlib.Path(cfg).read_text(encoding='utf-8')) if cfg else yaml.safe_load(inline_yaml)",
+                    "    base_cfg = base_cfg or {}",
+                    "    if overrides.get('quantization_bit') is None:",
+                    "        base_cfg.pop('quantization_bit', None)",
+                    "        base_cfg.pop('quantization_method', None)",
+                    "    if overrides.get('finetuning_type') == 'full':",
+                    "        for lk in ('lora_rank', 'lora_alpha', 'use_rslora', 'lora_target', 'lora_dropout'):",
+                    "            base_cfg.pop(lk, None)",
                     "    base_cfg.update(overrides)",
                     "    if ds_dir and ds_info_name:",
                     "        base_cfg['dataset_dir'] = ds_dir",
@@ -2019,17 +2440,37 @@ class CliColabProvider:
                     "    merged_yaml.write_text(yaml.safe_dump(base_cfg, sort_keys=False), encoding='utf-8')",
                     "    args = [cli, 'train', str(merged_yaml)]",
                     "else:",
-                    "    ds_args = ['--dataset_dir', ds_dir, '--dataset', ds_info_name] if (ds_dir and ds_info_name) else []",
+                    "    ft_type = str(overrides.get('finetuning_type', 'lora'))",
                     "    args = [",
                     "        cli, 'train',",
-                    "        '--model_name_or_path', model,",
-                    "        '--stage', 'sft', '--do_train', 'true', '--finetuning_type', 'lora',",
-                    f"        '--lora_rank', {json.dumps(str(lora_rank))},",
-                    f"        '--lora_alpha', {json.dumps(str(lora_alpha))},",
-                    f"        '--num_train_epochs', {json.dumps(str(epochs))},",
-                    f"        '--learning_rate', {json.dumps(str(lr))},",
+                    "        '--model_name_or_path', str(overrides.get('model_name_or_path', model)),",
+                    "        '--stage', str(overrides.get('stage', 'sft')), '--do_train', 'true', '--finetuning_type', ft_type,",
+                    "    ]",
+                    "    if ft_type != 'full':",
+                    "        args.extend([",
+                    "            '--lora_rank', str(overrides['lora_rank']),",
+                    "            '--lora_alpha', str(overrides['lora_alpha']),",
+                    "            '--use_rslora', 'true' if overrides.get('use_rslora') else 'false',",
+                    "            '--lora_target', str(overrides['lora_target']),",
+                    "        ])",
+                    "        if overrides.get('lora_dropout') is not None:",
+                    "            args.extend(['--lora_dropout', str(overrides['lora_dropout'])])",
+                    "    args.extend([",
+                    "        '--cutoff_len', str(overrides['cutoff_len']),",
+                    "        '--per_device_train_batch_size', str(overrides['per_device_train_batch_size']),",
+                    "        '--gradient_accumulation_steps', str(overrides['gradient_accumulation_steps']),",
+                    "        '--num_train_epochs', str(overrides['num_train_epochs']),",
+                    "        '--learning_rate', str(overrides['learning_rate']),",
                     "        '--output_dir', str(out_dir), '--overwrite_output_dir', 'true',",
-                    "    ] + ds_args",
+                    "    ])",
+                    "    if overrides.get('quantization_bit') is not None:",
+                    "        args.extend(['--quantization_bit', str(overrides['quantization_bit'])])",
+                    "    if overrides.get('bf16'):",
+                    "        args.extend(['--bf16', 'true'])",
+                    "    elif overrides.get('fp16'):",
+                    "        args.extend(['--fp16', 'true'])",
+                    "    if ds_dir and ds_info_name:",
+                    "        args.extend(['--dataset_dir', ds_dir, '--dataset', ds_info_name])",
                     "subprocess.run(args, check=True)",
                     "skip_names = {'merged_train_config.yaml', 'artifact_manifest.json', 'adapter_artifacts.tar.gz'}",
                     "non_weight_prefixes = ('training_args', 'optimizer', 'scheduler', 'scaler', 'rng_state', 'trainer_state')",
@@ -2040,7 +2481,7 @@ class CliColabProvider:
                     "    sys.exit('LoRA training produced no trained model/adapter weight files (*.safetensors/*.bin/*.pt)')",
                     "files = {p.relative_to(out_dir).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest() for p in real_paths}",
                     f"manifest_p = pathlib.Path({json.dumps(manifest_shell_path)})",
-                    f"manifest_p.write_text(json.dumps({{'model': model, 'dataset': ds_name, 'lora_rank': {lora_rank}, 'lora_alpha': {lora_alpha}, 'files': files}}, sort_keys=True), encoding='utf-8')",
+                    "manifest_p.write_text(json.dumps({'model': model, 'dataset': ds_name, 'finetuning_type': overrides.get('finetuning_type'), 'lora_rank': overrides.get('lora_rank'), 'lora_alpha': overrides.get('lora_alpha'), 'use_rslora': overrides.get('use_rslora'), 'lora_target': overrides.get('lora_target'), 'cutoff_len': overrides.get('cutoff_len'), 'per_device_train_batch_size': overrides.get('per_device_train_batch_size'), 'files': files}, sort_keys=True), encoding='utf-8')",
                     f"archive_p = pathlib.Path({json.dumps(archive_shell_path)})",
                     "with tarfile.open(archive_p, 'w:gz') as tf:",
                     "    tf.add(manifest_p, arcname='artifact_manifest.json')",
@@ -2057,7 +2498,28 @@ class CliColabProvider:
             workflow_path = str(payload.get("workflow_path") or "").strip()
             if not workflow and not workflow_path:
                 raise ConfigError("comfy_batch job requires payload.workflow (JSON object) or payload.workflow_path")
+            if isinstance(workflow, dict):
+                workflow = patch_comfy_workflow(workflow, payload)
             workflow_str = json.dumps(workflow) if workflow is not None else ""
+            comfy_patch_params = {
+                k: payload.get(k)
+                for k in (
+                    "steps",
+                    "cfg",
+                    "seed",
+                    "width",
+                    "height",
+                    "frames",
+                    "batch_size",
+                    "diffusion_steps",
+                    "diffusion_cfg",
+                    "diffusion_seed",
+                    "diffusion_width",
+                    "diffusion_height",
+                    "diffusion_frames",
+                )
+                if payload.get(k) is not None
+            }
             manifest_shell_path = f"/content/colab_easy2use/artifacts/{job_id}_comfy_manifest.json"
             remote_artifact_path = f"content/colab_easy2use/artifacts/{job_id}_comfy_outputs.tar.gz"
             archive_shell_path = f"/{remote_artifact_path}"
@@ -2069,7 +2531,32 @@ class CliColabProvider:
                     "import hashlib, io, json, os, pathlib, sys, tarfile, time, urllib.parse, urllib.request",
                     f"wf_str = {json.dumps(workflow_str)}",
                     f"wf_path = {json.dumps(workflow_path)}",
+                    f"patch_p = json.loads({json.dumps(json.dumps(comfy_patch_params))})",
                     "wf = json.loads(wf_str) if wf_str else json.loads(pathlib.Path(wf_path).read_text(encoding='utf-8'))",
+                    "if patch_p and isinstance(wf, dict):",
+                    "    p_steps = patch_p.get('steps') if patch_p.get('steps') is not None else patch_p.get('diffusion_steps')",
+                    "    p_cfg = patch_p.get('cfg') if patch_p.get('cfg') is not None else patch_p.get('diffusion_cfg')",
+                    "    p_seed = patch_p.get('seed') if patch_p.get('seed') is not None else patch_p.get('diffusion_seed')",
+                    "    p_w = patch_p.get('width') if patch_p.get('width') is not None else patch_p.get('diffusion_width')",
+                    "    p_h = patch_p.get('height') if patch_p.get('height') is not None else patch_p.get('diffusion_height')",
+                    "    p_f = patch_p.get('frames') if patch_p.get('frames') is not None else patch_p.get('diffusion_frames')",
+                    "    p_bs = patch_p.get('batch_size')",
+                    "    for _node in wf.values():",
+                    "        if not isinstance(_node, dict) or not isinstance(_node.get('inputs'), dict): continue",
+                    "        _cls, _inp = str(_node.get('class_type') or ''), _node['inputs']",
+                    "        if _cls in {'KSampler', 'KSamplerAdvanced', 'SamplerCustom', 'SamplerCustomAdvanced'} or 'Sampler' in _cls:",
+                    "            if p_steps is not None and ('steps' in _inp or _cls in {'KSampler', 'KSamplerAdvanced'}): _inp['steps'] = int(p_steps)",
+                    "            if p_cfg is not None and ('cfg' in _inp or _cls in {'KSampler', 'KSamplerAdvanced'}): _inp['cfg'] = float(p_cfg)",
+                    "            if p_seed is not None:",
+                    "                if 'noise_seed' in _inp: _inp['noise_seed'] = int(p_seed)",
+                    "                elif 'seed' in _inp or _cls == 'KSampler': _inp['seed'] = int(p_seed)",
+                    "        if 'Latent' in _cls:",
+                    "            if p_w is not None and 'width' in _inp: _inp['width'] = int(p_w)",
+                    "            if p_h is not None and 'height' in _inp: _inp['height'] = int(p_h)",
+                    "            if p_f is not None:",
+                    "                if 'length' in _inp: _inp['length'] = int(p_f)",
+                    "                elif 'frames' in _inp: _inp['frames'] = int(p_f)",
+                    "            if p_bs is not None and 'batch_size' in _inp: _inp['batch_size'] = int(p_bs)",
                     "save_classes = {'SaveImage', 'SaveLatent', 'SaveAnimatedWEBP', 'SaveAnimatedPNG', 'SaveVideo', 'VHS_VideoCombine', 'SaveAudio'}",
                     "expected_nodes = [nid for nid, node in wf.items() if isinstance(node, dict) and (str(node.get('class_type', '')) in save_classes or str(node.get('class_type', '')).startswith('Save'))]",
                     "if not expected_nodes:",

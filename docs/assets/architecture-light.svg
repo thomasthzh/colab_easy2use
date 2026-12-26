@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 440" width="960" height="440" role="img" aria-labelledby="arch-title arch-desc">
+  <title id="arch-title">colab_easy2use v2.1 Architecture (Light)</title>
+  <desc id="arch-desc">Self-hosted FastAPI control plane, React 19 zero-CDN workbench, SQLite WAL Schema v3 with integer microCU ledger, 3-loop Watchdog, Marimo 0.26.1 dual-lab ASGI proxy, and loopback SSH tunnel pool.</desc>
+  <rect x="0" y="0" width="960" height="440" rx="12" fill="#F5F5F3" stroke="#D4D7DD" stroke-width="1.5"/>
+  <text x="32" y="42" fill="#121316" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="18" font-weight="700">colab_easy2use v2.1 — Self-Hosted Control Plane Architecture</text>
+  <text x="32" y="64" fill="#42464F" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">Understand first. Compute with intent. · Integer uCU · 0-CU Learning Studio · Zero External CDN</text>
+
+  <!-- Layer 1: Browser SPA -->
+  <rect x="32" y="86" width="896" height="72" rx="8" fill="#FFFFFF" stroke="#D4D7DD" stroke-width="1.2"/>
+  <rect x="32" y="86" width="5" height="72" rx="2" fill="#0E6BA8"/>
+  <text x="52" y="112" fill="#121316" font-family="ui-sans-serif, system-ui, sans-serif" font-size="14" font-weight="700">Browser SPA (React 19 + TypeScript + Tailwind v4 · Light/Dark · ZH/EN · Precompressed .br/.gz)</text>
+  <text x="52" y="138" fill="#42464F" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">Cockpit (/)  |  0-CU Learn Studio (/learn)  |  Tool Launchpad (/tools)  |  Batch Queue (/queue)  |  Analytics  |  Admin Fleet</text>
+
+  <!-- Arrow 1 -> 2 -->
+  <line x1="480" y1="158" x2="480" y2="186" stroke="#575E69" stroke-width="1.5"/>
+  <polygon points="474,182 486,182 480,190" fill="#575E69"/>
+  <text x="494" y="177" fill="#575E69" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">REST / SSE (12s heartbeat, event_epoch) / Pre-Accept Auth WebSocket</text>
+
+  <!-- Layer 2: FastAPI Control Plane -->
+  <rect x="32" y="192" width="896" height="122" rx="8" fill="#FFFFFF" stroke="#D4D7DD" stroke-width="1.2"/>
+  <rect x="32" y="192" width="5" height="122" rx="2" fill="#B53808"/>
+  <text x="52" y="216" fill="#121316" font-family="ui-sans-serif, system-ui, sans-serif" font-size="14" font-weight="700">FastAPI Control Plane (3-Tier Auth: none | token | forward_auth | plugin v2.0 + CSRF + SecurityHeaders)</text>
+
+  <rect x="52" y="230" width="270" height="68" rx="6" fill="#ECECE8" stroke="#D4D7DD" stroke-width="1"/>
+  <text x="64" y="252" fill="#121316" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="700">CU Guard &amp; Stop Truthfulness</text>
+  <text x="64" y="270" fill="#42464F" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">Integer uCU Quote &amp; owner_floor_cu</text>
+  <text x="64" y="286" fill="#42464F" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">3-Loop Watchdog · Persistent Stop Lock</text>
+
+  <rect x="338" y="230" width="276" height="68" rx="6" fill="#ECECE8" stroke="#D4D7DD" stroke-width="1"/>
+  <text x="350" y="252" fill="#121316" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="700">0-CU Compiler &amp; 13-State Queue</text>
+  <text x="350" y="270" fill="#42464F" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">58 Golden Math Cases (Unified Engine)</text>
+  <text x="350" y="286" fill="#42464F" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">Immutable SHA-256 Dataset Snapshots</text>
+
+  <rect x="630" y="230" width="280" height="68" rx="6" fill="#ECECE8" stroke="#D4D7DD" stroke-width="1"/>
+  <text x="642" y="252" fill="#121316" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="700">Allowlisted Loopback Proxy</text>
+  <text x="642" y="270" fill="#42464F" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">Per-session pools (20000-29999)</text>
+  <text x="642" y="286" fill="#42464F" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">Zero static fallback · 504/503 taxonomy</text>
+
+  <!-- Arrows 2 -> 3 -->
+  <line x1="184" y1="314" x2="184" y2="342" stroke="#575E69" stroke-width="1.5"/>
+  <polygon points="178,338 190,338 184,346" fill="#575E69"/>
+  <line x1="480" y1="314" x2="480" y2="342" stroke="#575E69" stroke-width="1.5"/>
+  <polygon points="474,338 486,338 480,346" fill="#575E69"/>
+  <line x1="774" y1="314" x2="774" y2="342" stroke="#575E69" stroke-width="1.5"/>
+  <polygon points="768,338 780,338 774,346" fill="#575E69"/>
+
+  <!-- Layer 3: Storage, 0-CU Marimo Labs, Providers -->
+  <rect x="32" y="348" width="290" height="68" rx="8" fill="#FFFFFF" stroke="#D4D7DD" stroke-width="1.2"/>
+  <rect x="32" y="348" width="5" height="68" rx="2" fill="#137333"/>
+  <text x="48" y="372" fill="#121316" font-family="ui-sans-serif, system-ui, sans-serif" font-size="13" font-weight="700">SQLite WAL Schema v3</text>
+  <text x="48" y="392" fill="#42464F" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">250ms L2 Barrier · Restore Tx Log</text>
+  <text x="48" y="407" fill="#575E69" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10">60s PASSIVE ckpt · 0 shutdown TRUNCATE</text>
+
+  <rect x="336" y="348" width="288" height="68" rx="8" fill="#FFFFFF" stroke="#D4D7DD" stroke-width="1.2"/>
+  <rect x="336" y="348" width="5" height="68" rx="2" fill="#5548B8"/>
+  <text x="352" y="372" fill="#121316" font-family="ui-sans-serif, system-ui, sans-serif" font-size="13" font-weight="700">Marimo 0.26.1 Dual Labs (0 CU)</text>
+  <text x="352" y="392" fill="#42464F" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">/marimo/lora &amp; /marimo/diffusion</text>
+  <text x="352" y="407" fill="#575E69" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10">include_code=False · Origin + /healthz</text>
+
+  <rect x="638" y="348" width="290" height="68" rx="8" fill="#FFFFFF" stroke="#D4D7DD" stroke-width="1.2"/>
+  <rect x="638" y="348" width="5" height="68" rx="2" fill="#B53808"/>
+  <text x="654" y="372" fill="#121316" font-family="ui-sans-serif, system-ui, sans-serif" font-size="13" font-weight="700">Colab Providers (Mock / CLI)</text>
+  <text x="654" y="392" fill="#42464F" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">MockColabProvider (0 real CU)</text>
+  <text x="654" y="407" fill="#575E69" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10">CliColabProvider (T4/L4/A100/G4/H100)</text>
+</svg>

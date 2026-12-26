@@ -8,8 +8,9 @@ from fastapi import APIRouter, Query, Request, status
 from ..auth.base import Principal
 from ..auth.middleware import make_error_response
 from ..providers.base import ConfigError, NotFoundError, ProviderError
-from ..services.recipes import RECIPE_BY_ID
-from .schemas import RecipeLaunchRequest
+from ..services.recipes import RECIPE_BY_ID, compile_experiment_spec
+from .quotas import build_personal_quota_summary
+from .schemas import RecipeCompileRequest, RecipeLaunchRequest
 
 router = APIRouter(prefix="/api/v1/recipes", tags=["recipes"])
 
@@ -19,24 +20,86 @@ def _principal(request: Request) -> Principal | None:
     return p if isinstance(p, Principal) else None
 
 
-def _is_admin(principal: Principal | None) -> bool:
-    return principal is None or principal.is_admin()
+def _is_admin(principal: Principal | None, state: Any | None = None) -> bool:
+    if principal is None:
+        return getattr(getattr(state, "config", None), "auth_mode", None) == "none"
+    return principal.is_admin()
 
 
 @router.get("")
 async def list_recipes(
     request: Request,
     gpu: str | None = Query(default=None),
-) -> dict[str, Any]:
+) -> Any:
     state = request.app.state.app_state
     principal = _principal(request)
+    if principal is None and not _is_admin(principal, state):
+        return make_error_response(
+            status_code=401,
+            code="unauthenticated",
+            message="Authentication required",
+            request_id=getattr(request.state, "request_id", "") or "",
+        )
     running = await state.repos.sessions.list_running()
-    if not _is_admin(principal):
+    if not _is_admin(principal, state):
         assert principal is not None
         running = [s for s in running if s.get("owner") == principal.id]
     active_session = running[0] if running else None
     items = state.recipes.list_recipes(gpu=gpu, active_session=active_session)
     return {"items": items}
+
+
+@router.post("/compile")
+async def compile_recipe(
+    payload: RecipeCompileRequest,
+    request: Request,
+) -> Any:
+    """Strictly 0-CU authoritative compiler: ExperimentSpec -> LaunchQuote + YAML/ComfyUI/Marimo/JobPayload."""
+    state = request.app.state.app_state
+    principal = _principal(request)
+    is_admin = _is_admin(principal, state)
+    if principal is None and not is_admin:
+        return make_error_response(
+            status_code=401,
+            code="unauthenticated",
+            message="Authentication required",
+            request_id=getattr(request.state, "request_id", "") or "",
+        )
+    owner = principal.id if principal is not None else "local"
+
+    quota_profile = None
+    available_to_commit_cu: float | None = None
+    if not is_admin:
+        quota_profile = await state.repos.user_quotas.get_profile(owner) or (
+            principal.quota_profile if principal is not None else None
+        )
+        personal = await build_personal_quota_summary(state, owner, principal=principal)
+        available_to_commit_cu = float(personal.get("available_to_commit_cu") or 0.0)
+    else:
+        usage_cache = getattr(state, "usage_cache", None)
+        usage_info = (
+            usage_cache.last_usage
+            if usage_cache is not None and usage_cache.last_usage is not None
+            else getattr(state, "_usage_cache", None)
+        )
+        if usage_info is not None:
+            headroom = await state.budget.get_budget_headroom(float(usage_info.balance))
+            available_to_commit_cu = float(headroom.get("available_to_commit") or 0.0)
+
+    compiled = compile_experiment_spec(
+        payload.spec,
+        target=payload.target,
+        accelerator=payload.accelerator,
+        duration_minutes=payload.duration_minutes,
+        cu_cap=payload.cu_cap,
+        allow_higher_cost_fallback=payload.allow_higher_cost_fallback,
+        max_rate_per_hour=payload.max_rate_per_hour,
+        quota_profile=quota_profile,
+        available_to_commit_cu=available_to_commit_cu,
+        mock_mode=bool(state.provider.is_mock),
+        is_admin=is_admin,
+    )
+    return compiled.model_dump()
 
 
 @router.post("/{recipe_id}/launch", status_code=status.HTTP_202_ACCEPTED)
@@ -65,7 +128,7 @@ async def launch_recipe(
                     request_id=request_id,
                     details={"session_id": payload.session_id},
                 )
-            if not _is_admin(principal):
+            if not _is_admin(principal, state):
                 assert principal is not None
                 if bound.get("owner") != principal.id:
                     return make_error_response(
@@ -85,12 +148,24 @@ async def launch_recipe(
             resolved_session_id = bound["id"]
             resolved_session_name = bound["name"]
         else:
-            session = await state.repos.sessions.get_active_by_name(payload.session_name)
+            owner_arg = None if _is_admin(principal, state) else principal.id  # type: ignore[union-attr]
+            session = await state.repos.sessions.get_active_by_name(
+                payload.session_name, owner=owner_arg
+            )
+            if session is None and owner_arg is not None:
+                foreign = await state.repos.sessions.get_active_by_name(payload.session_name)
+                if foreign is not None and foreign.get("owner") != owner_arg:
+                    return make_error_response(
+                        status_code=403,
+                        code="forbidden",
+                        message="You do not have permission to deploy tools onto this GPU session",
+                        request_id=request_id,
+                    )
             if session is not None and (session.get("status") != "RUNNING" or session.get("external_unmanaged")):
                 session = None
 
             if session is not None:
-                if not _is_admin(principal):
+                if not _is_admin(principal, state):
                     assert principal is not None
                     if session.get("owner") != principal.id:
                         return make_error_response(
@@ -102,7 +177,6 @@ async def launch_recipe(
                 resolved_session_id = session["id"]
                 resolved_session_name = session["name"]
             elif explicit_name:
-                # Explicit nonexistent session_name MUST fail closed with 404 (never silently deploy onto another GPU)
                 return make_error_response(
                     status_code=404,
                     code="not_found",
@@ -115,7 +189,7 @@ async def launch_recipe(
                     for s in await state.repos.sessions.list_running()
                     if not s.get("external_unmanaged")
                 ]
-                if _is_admin(principal):
+                if _is_admin(principal, state):
                     if running:
                         resolved_session_id = running[0]["id"]
                         resolved_session_name = running[0]["name"]
@@ -148,13 +222,12 @@ async def launch_recipe(
         sig = inspect.signature(state.recipes.launch_recipe)
         if resolved_session_id is not None and "session_id" in sig.parameters:
             kwargs["session_id"] = resolved_session_id
-        if not _is_admin(principal):
+        if not _is_admin(principal, state):
             assert principal is not None
             if "owner" in sig.parameters:
                 kwargs["owner"] = principal.id
             if "expected_owner" in sig.parameters:
                 kwargs["expected_owner"] = principal.id
-        # Lifecycle lock is acquired inside RecipeService.launch_recipe() (avoid re-entrant asyncio.Lock deadlock)
         result = await state.recipes.launch_recipe(recipe_id, **kwargs)
     except NotFoundError as exc:
         return make_error_response(

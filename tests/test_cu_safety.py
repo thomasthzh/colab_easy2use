@@ -85,7 +85,7 @@ async def test_zero_autostart_on_boot_wal_pragmas_and_confirm_gate(app_context_f
         data = resp.json()
         assert data["mock_mode"] is True
         assert data["active_session"] is None
-        assert abs(data["usage"]["balance"] - 2499.11) < 0.01
+        assert abs(data["usage"]["balance"] - 1000.00) < 0.01
         assert elapsed_ms < 250.0
 
         # Missing explicit confirmation (confirmed=False) MUST allocate 0 GPUs
@@ -142,9 +142,13 @@ async def test_insufficient_budget_allocates_zero(app_context_factory) -> None:
         assert ctx.provider.allocate_call_count == 0
 
         # 3b. Daily CU cap exceeded
-        ctx.provider.balance = 2499.11
-        patch_daily = await ctx.client.patch("/api/v1/settings", json={"daily_cu_cap": 1.0})
+        ctx.provider.balance = 1000.00
+        s_rev = (await ctx.client.get("/api/v1/settings")).json()["revision"]
+        patch_daily = await ctx.client.patch(
+            "/api/v1/settings", json={"daily_cu_cap": 1.0, "expected_revision": s_rev}
+        )
         assert patch_daily.status_code == 200
+        s_rev = patch_daily.json()["revision"]
         over_daily = await ctx.client.post(
             "/api/v1/gpu/start",
             json={"accelerator": "A100", "session_name": "main", "confirmed": True},
@@ -155,7 +159,8 @@ async def test_insufficient_budget_allocates_zero(app_context_factory) -> None:
 
         # 3c. Session CU cap below requested accelerator burn rate
         patch_sess = await ctx.client.patch(
-            "/api/v1/settings", json={"daily_cu_cap": 100.0, "session_cu_cap": 2.0}
+            "/api/v1/settings",
+            json={"daily_cu_cap": 100.0, "session_cu_cap": 2.0, "expected_revision": s_rev},
         )
         assert patch_sess.status_code == 200
         over_sess = await ctx.client.post(
@@ -394,10 +399,17 @@ async def test_aborted_or_failed_job_never_reports_success_and_drains(app_contex
 
 async def test_watchdog_dual_signal_vetoes_stale_reset_and_autostop(app_context_factory) -> None:
     async with app_context_factory() as ctx:
-        await ctx.client.patch(
+        s_rev = (await ctx.client.get("/api/v1/settings")).json()["revision"]
+        patch_wd = await ctx.client.patch(
             "/api/v1/settings",
-            json={"watchdog_enabled": True, "idle_minutes": 10, "gpu_busy_pct": 5},
+            json={
+                "watchdog_enabled": True,
+                "idle_minutes": 10,
+                "gpu_busy_pct": 5,
+                "expected_revision": s_rev,
+            },
         )
+        assert patch_wd.status_code == 200
         start_resp = await ctx.client.post(
             "/api/v1/gpu/start",
             json={"accelerator": "L4", "session_name": "main", "allow_scheduler": True, "confirmed": True},
@@ -463,6 +475,7 @@ async def test_watchdog_dual_signal_vetoes_stale_reset_and_autostop(app_context_
             }
         )
         future_ts = now_ms() + (25 * 60 * 1000)
+        ctx.provider.clock_ms = lambda: future_ts
         await _drive_telemetry_once(ctx.state, now=future_ts)
         await ctx.state.repos.sessions.update(
             session_id,
@@ -478,19 +491,18 @@ async def test_watchdog_dual_signal_vetoes_stale_reset_and_autostop(app_context_
         assert sess is not None and sess["status"] == "RUNNING"
         assert ctx.provider.active_runtime_count == 1
 
-        # 10d. Finish vetoing job; advance fake clock past idle_minutes with fresh low GPU util -> AUTO-STOP!
+        # 10d. Finish vetoing job; advance fake clock past idle_minutes with continuous fresh low GPU util -> AUTO-STOP!
         await ctx.state.repos.batch_jobs.update(running_job["id"], {"status": "SUCCEEDED"})
-        autostop_ts = future_ts + (15 * 60 * 1000)
-        await ctx.state.repos.sessions.update(
-            session_id,
-            {
-                "last_activity_at": long_ago,
-                "last_gpu_busy_at": long_ago,
-                "last_probe_at": autostop_ts - 1000,
-                "gpu_util": 1.0,
-                "idle_since": long_ago,
-            },
-        )
+        ctx.provider.forced_gpu_util = 1.0
+        # Drive continuous fresh telemetry samples (< 30s stale_ms) so 60s EMA exit hold clears
+        # and idle_minutes=10 elapses without triggering a silent observation gap!
+        cursor_ts = future_ts
+        for _ in range(30):  # 30 * 25s = 12.5 minutes (> 10m idle + 60s EMA exit hold)
+            cursor_ts += 25 * 1000
+            ctx.provider.clock_ms = lambda ts=cursor_ts: ts
+            await _drive_telemetry_once(ctx.state, now=cursor_ts)
+        autostop_ts = cursor_ts + 1000
+        ctx.provider.clock_ms = lambda: autostop_ts
         wd_res = await _drive_watchdog_once(ctx.state, now=autostop_ts)
         assert wd_res["termination_requested"] is True
 
@@ -808,19 +820,19 @@ async def test_zero_cu_vram_lora_and_juicer_math_sanity(app_context_factory) -> 
         econ = (
             await ctx.client.post(
                 "/api/v1/learning/cu-juicer",
-                json={"balance": 2499.11, "mode": "economy"},
+                json={"balance": 1000.00, "mode": "economy"},
             )
         ).json()
         fast = (
             await ctx.client.post(
                 "/api/v1/learning/cu-juicer",
-                json={"balance": 2499.11, "mode": "fastest"},
+                json={"balance": 1000.00, "mode": "fastest"},
             )
         ).json()
         assert econ["recommended_gpu"] == "T4"
         assert fast["recommended_gpu"] == "H100"
         assert econ["lora_runs"] > fast["lora_runs"] > 0
-        assert econ["hours_by_gpu"]["L4"] == pytest.approx(round(2499.11 / 1.60, 2))
+        assert econ["hours_by_gpu"]["L4"] == pytest.approx(round(1000.00 / 1.60, 2))
         assert ctx.provider.allocate_call_count == 0
 
 
@@ -1122,8 +1134,11 @@ async def test_cancelled_sqlite_transaction_does_not_poison_writer(tmp_path: Pat
 async def test_settings_patch_rejects_null_for_non_nullable_fields(app_context_factory) -> None:
     """P0-09: Explicit null for non-nullable settings MUST return 400/422; nullable caps stay allowed."""
     async with app_context_factory() as ctx:
+        s_rev = (await ctx.client.get("/api/v1/settings")).json()["revision"]
         for field in ("gpu_busy_pct", "idle_minutes", "watchdog_enabled", "auto_fallback", "juicer_mode", "theme", "language"):
-            bad = await ctx.client.patch("/api/v1/settings", json={field: None})
+            bad = await ctx.client.patch(
+                "/api/v1/settings", json={field: None, "expected_revision": s_rev}
+            )
             assert bad.status_code in {400, 422}, (
                 f"PATCH /api/v1/settings accepted explicit null for non-nullable {field!r}!"
             )
@@ -1136,7 +1151,8 @@ async def test_settings_patch_rejects_null_for_non_nullable_fields(app_context_f
 
         # Nullable CU caps MUST still accept explicit null (unlimited)
         ok_null_caps = await ctx.client.patch(
-            "/api/v1/settings", json={"daily_cu_cap": None, "session_cu_cap": None}
+            "/api/v1/settings",
+            json={"daily_cu_cap": None, "session_cu_cap": None, "expected_revision": s_rev},
         )
         assert ok_null_caps.status_code == 200
         assert ok_null_caps.json()["daily_cu_cap"] is None
@@ -1146,7 +1162,11 @@ async def test_settings_patch_rejects_null_for_non_nullable_fields(app_context_f
 async def test_omitted_auto_fallback_honors_persisted_false_setting(app_context_factory) -> None:
     """P1-11: Omitting auto_fallback in /gpu/start MUST respect persisted auto_fallback=False."""
     async with app_context_factory() as ctx:
-        await ctx.client.patch("/api/v1/settings", json={"auto_fallback": False})
+        s_rev = (await ctx.client.get("/api/v1/settings")).json()["revision"]
+        p_fb = await ctx.client.patch(
+            "/api/v1/settings", json={"auto_fallback": False, "expected_revision": s_rev}
+        )
+        assert p_fb.status_code == 200
         ctx.provider.unavailable_accelerators = {"L4"}
 
         resp = await ctx.client.post(
@@ -1203,7 +1223,7 @@ async def test_sse_emits_message_event_and_paginates_beyond_200(app_context_fact
         stream = ctx.state.events.stream_sse(after_id=1, ping_interval_s=0.1)
         try:
             async for chunk in stream:
-                if chunk.startswith(":"):
+                if chunk.startswith(":") or chunk.startswith("event: heartbeat"):
                     break
                 assert "event: message\n" in chunk, f"SSE must emit `event: message` for EventSource.onmessage: {chunk!r}"
                 data_line = next(ln for ln in chunk.splitlines() if ln.startswith("data: "))
@@ -2927,12 +2947,13 @@ def test_validate_workload_archive_rejects_fake_weights_undeclared_members_and_t
 
 async def test_stop_all_rediscovered_survivor_failed_final_verify_restores_cleanup_pending(
     app_context_factory,
+    tmp_path: Path,
 ) -> None:
     """Round 10 P0: Stop-All rediscovering a runtime after empty Step-1 verify with failed final verify restores CLEANUP_PENDING (0 stopped / 1 pending)."""
     from colab_easy2use.providers.base import ProviderError
 
-    for fail_second_terminate in (False, True):
-        async with app_context_factory() as ctx:
+    for idx, fail_second_terminate in enumerate((False, True)):
+        async with app_context_factory(db_path=tmp_path / f"rediscover_{idx}.db") as ctx:
             started = await ctx.client.post(
                 "/api/v1/gpu/start",
                 json={"accelerator": "L4", "session_name": "rediscover-survivor", "confirmed": True},
@@ -3643,48 +3664,398 @@ async def test_dataset_occ_stale_preconditions_return_409_and_preserve_server_co
         assert loser.json()["error"]["details"]["current"]["sha256"] == winner.json()["item"]["sha256"]
 
 
-async def test_dataset_occ_omitting_preconditions_remains_backward_compatible(
+async def test_dataset_occ_requires_explicit_expected_revision(
     app_context_factory,
 ) -> None:
-    """Omitting expected_updated_at and expected_sha256 (or passing null) preserves backward-compatible updates."""
+    """v2.0 explicit OCC contract (P1-08): missing expected_revision -> 428; stale -> 409; valid -> 200."""
     import json
 
-    row_a = json.dumps({"instruction": "Legacy A", "input": "", "output": "A"})
-    row_b = json.dumps({"instruction": "Legacy B", "input": "", "output": "B"})
-    row_c = json.dumps({"instruction": "Legacy C", "input": "", "output": "C"})
+    row_a = json.dumps({"instruction": "OCC v2 A", "input": "", "output": "A"})
+    row_b = json.dumps({"instruction": "OCC v2 B", "input": "", "output": "B"})
+    row_c = json.dumps({"instruction": "OCC v2 C", "input": "", "output": "C"})
 
     async with app_context_factory() as ctx:
         create_resp = await ctx.client.post(
             "/api/v1/datasets",
-            json={"name": "occ_legacy.jsonl", "format": "alpaca", "content_text": row_a},
+            json={"name": "occ_v2.jsonl", "format": "alpaca", "content_text": row_a},
         )
         assert create_resp.status_code == 201
         item_a = create_resp.json()["item"]
         ds_id = item_a["id"]
+        rev_a = item_a.get("revision", 1)
+        assert rev_a == 1
 
-        # Update without OCC fields succeeds and still strictly advances updated_at.
+        # 1) Omitting expected_revision (or passing null) MUST fail closed with 428 precondition_required.
+        missing_rev = await ctx.client.put(
+            f"/api/v1/datasets/{ds_id}",
+            json={"name": "occ_v2.jsonl", "format": "alpaca", "content_text": row_b},
+        )
+        assert missing_rev.status_code == 428
+        assert missing_rev.json()["error"]["code"] == "precondition_required"
+
+        null_rev = await ctx.client.put(
+            f"/api/v1/datasets/{ds_id}",
+            json={
+                "content_text": row_b,
+                "expected_revision": None,
+            },
+        )
+        assert null_rev.status_code == 428
+        assert null_rev.json()["error"]["code"] == "precondition_required"
+
+        # 2) Valid expected_revision advances revision atomically.
         put_b = await ctx.client.put(
             f"/api/v1/datasets/{ds_id}",
-            json={"name": "occ_legacy.jsonl", "format": "alpaca", "content_text": row_b},
+            json={
+                "name": "occ_v2.jsonl",
+                "format": "alpaca",
+                "content_text": row_b,
+                "expected_revision": rev_a,
+            },
         )
         assert put_b.status_code == 200
         item_b = put_b.json()["item"]
         assert item_b["content_text"] == row_b
-        assert item_b["updated_at"] > item_a["updated_at"]
+        assert item_b["revision"] == rev_a + 1
+        assert item_b["updated_at"] >= item_a["updated_at"]
 
-        # Explicit nulls for both optional preconditions also succeed.
-        put_c = await ctx.client.put(
+        # 3) Stale expected_revision MUST fail with 409 revision_conflict (or dataset_conflict).
+        stale_put = await ctx.client.put(
             f"/api/v1/datasets/{ds_id}",
             json={
                 "content_text": row_c,
-                "expected_updated_at": None,
-                "expected_sha256": None,
+                "expected_revision": rev_a,
             },
         )
-        assert put_c.status_code == 200
-        item_c = put_c.json()["item"]
-        assert item_c["content_text"] == row_c
-        assert item_c["updated_at"] > item_b["updated_at"]
+        assert stale_put.status_code == 409
+        assert stale_put.json()["error"]["code"] in {"revision_conflict", "dataset_conflict"}
+
+
+async def test_qa04_reserved_pre_dispatch_zero_cost_vs_dispatched_conservative(
+    app_context_factory,
+) -> None:
+    """QA-04: Split RESERVED (pre-dispatch, 0-cost) vs DISPATCHED (ambiguous timeout, conservative)."""
+    async with app_context_factory() as ctx:
+        bal_initial = (await ctx.provider.get_usage()).balance
+
+        # Phase A: RESERVED fails before provider.allocate() -> 0 provider calls, 0 CU cost
+        ctx.provider.fault_mode = "config_error"
+        r_res = await ctx.client.post(
+            "/api/v1/gpu/start",
+            json={"accelerator": "T4", "session_name": "qa04-reserved", "confirmed": True},
+        )
+        assert r_res.status_code in {400, 500, 502}
+        assert ctx.provider.allocate_call_count == 0
+        assert (await ctx.provider.get_usage()).balance == bal_initial
+
+        # Phase B: DISPATCHED ambiguous timeout -> single allocate call, conservative tracking, 0 zombies
+        ctx.provider.reset_faults()
+        ctx.provider.fault_mode = "timeout_ambiguous"
+        r_disp = await ctx.client.post(
+            "/api/v1/gpu/start",
+            json={"accelerator": "L4", "session_name": "qa04-dispatched", "confirmed": True},
+        )
+        assert r_disp.status_code in {200, 202, 502, 504}
+        assert ctx.provider.allocate_call_count == 1
+        active_rows = await ctx.state.repos.sessions.list_active()
+        tracked = {r["provider_id"] for r in active_rows if r.get("provider_id")}
+        assert set(ctx.provider.active_runtimes.keys()) - tracked == set()
+
+
+async def test_qa04_integer_microcu_5m_t4_quote_exact_parity(app_context_factory) -> None:
+    """QA-04 / CONTRACT-00 §3.3: POST /api/v1/gpu/quote 5m T4 exact integer uCU parity (91,667 + 27,500 = 119,167)."""
+    async with app_context_factory() as ctx:
+        resp = await ctx.client.post(
+            "/api/v1/gpu/quote",
+            json={"accelerator": "T4", "duration_minutes": 5, "allow_higher_cost_fallback": False},
+        )
+        assert resp.status_code == 200, resp.text
+        q = resp.json()
+        assert q["run_budget_uc"] == 91_667
+        assert q["stop_buffer_uc"] == 27_500
+        assert q["total_reserved_uc"] == 119_167
+        assert ctx.provider.allocate_call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_r3_owner_floor_cu_non_admin_zero_leak_and_concurrent_admission(
+    app_context_factory,
+    mock_auth_plugin_factory,
+) -> None:
+    """BP-FE-BLK-04: Non-admin owner_floor_cu denial returns ONLY shared_capacity_unavailable with 0 numeric leaks."""
+    import json
+    from colab_easy2use.auth.base import QuotaProfile
+
+    plugin, plugin_spec = mock_auth_plugin_factory()
+    admin_tok, _ = plugin.issue_token("usr_admin_0001")
+    mem_a_tok, _ = plugin.issue_token("usr_member_0003")
+    plugin.register_user(
+        "usr_member_0004",
+        roles={"user"},
+        display_name="Member B",
+        email="memberb@example.test",
+        quota_profile=QuotaProfile(
+            compute_enabled=True,
+            plan_name="starter",
+            daily_cu_cap_uc=10 * 1_000_000,
+            period_cu_cap_uc=40 * 1_000_000,
+            session_cu_cap_uc=5 * 1_000_000,
+            allowed_accelerators=("T4", "L4"),
+            max_concurrent_sessions=1,
+        ),
+    )
+    mem_b_tok, _ = plugin.issue_token("usr_member_0004")
+
+    forbidden_keys = {
+        "owner_floor_cu",
+        "effective_balance",
+        "balance",
+        "available_balance",
+        "active_reserved",
+        "shared_headroom",
+        "max_grant_cu",
+    }
+
+    # Initial balance = 2001.50 CU, owner_floor_cu = 2000.00 CU -> only 1.50 CU shared headroom above floor!
+    async with app_context_factory(
+        env_overrides={
+            "COLAB_AUTH_MODE": "plugin",
+            "COLAB_AUTH_PLUGIN": plugin_spec,
+            "COLAB_OWNER_FLOOR_CU": "2000",
+            "COLAB_MAX_CONCURRENT_SESSIONS": "2",
+        },
+        initial_balance=2001.50,
+    ) as ctx:
+        for uid in ("usr_member_0003", "usr_member_0004"):
+            await ctx.state.repos.user_quotas.upsert_with_occ(
+                uid,
+                QuotaProfile(
+                    compute_enabled=True,
+                    plan_name="starter",
+                    daily_cu_cap_uc=10 * 1_000_000,
+                    period_cu_cap_uc=40 * 1_000_000,
+                    session_cu_cap_uc=5 * 1_000_000,
+                    allowed_accelerators=("T4", "L4"),
+                    max_concurrent_sessions=1,
+                ),
+                require_revision=False,
+            )
+
+        # 1) Non-admin quote requiring > 1.50 CU (e.g. L4 60m = 1.60 + buffer) -> redacted shared_capacity_unavailable
+        q_deny = await ctx.client.post(
+            "/api/v1/gpu/quote",
+            headers={"X-Mock-Session": mem_a_tok},
+            json={"accelerator": "L4", "duration_minutes": 60, "allow_higher_cost_fallback": False},
+        )
+        assert q_deny.status_code == 200
+        qd = q_deny.json()
+        assert qd["quota_ok"] is False
+        assert qd["blocking_code"] == "shared_capacity_unavailable"
+        assert "2000" not in json.dumps(qd)
+        assert "2001.5" not in json.dumps(qd)
+        for fk in forbidden_keys:
+            assert fk not in qd, f"Forbidden key {fk!r} leaked in non-admin quote"
+
+        # 2) Non-admin start exceeding floor -> 409 shared_capacity_unavailable + zero numeric leak
+        s_deny = await ctx.client.post(
+            "/api/v1/gpu/start",
+            headers={"X-Mock-Session": mem_a_tok},
+            json={"accelerator": "L4", "duration_minutes": 60, "session_name": "floor-deny", "confirmed": True},
+        )
+        assert s_deny.status_code == 409
+        err = s_deny.json()["error"]
+        assert err["code"] == "shared_capacity_unavailable"
+        assert err["message"] == "Shared compute capacity temporarily unavailable."
+        assert "2000" not in json.dumps(s_deny.json())
+        assert "2001.5" not in json.dumps(s_deny.json())
+        for fk in forbidden_keys:
+            assert fk not in err.get("details", {}), f"Forbidden key {fk!r} leaked in non-admin 409 details"
+
+        # 3) Concurrent non-admin starts each needing ~1.1275 CU (T4 60m) with only 1.50 CU headroom -> at most ONE succeeds!
+        r_a, r_b = await asyncio.gather(
+            ctx.client.post(
+                "/api/v1/gpu/start",
+                headers={"X-Mock-Session": mem_a_tok},
+                json={"accelerator": "T4", "duration_minutes": 60, "session_name": "conc-a", "confirmed": True},
+            ),
+            ctx.client.post(
+                "/api/v1/gpu/start",
+                headers={"X-Mock-Session": mem_b_tok},
+                json={"accelerator": "T4", "duration_minutes": 60, "session_name": "conc-b", "confirmed": True},
+            ),
+        )
+        codes = sorted([r_a.status_code, r_b.status_code])
+        assert codes == [202, 409], f"Expected exactly one concurrent start to pass floor guard, got {codes}"
+
+        # 4) Admin fleet exposes owner_floor_cu=2000.0 and admin start is NOT blocked by owner_floor_cu
+        adm_fl = await ctx.client.get("/api/v1/admin/fleet", headers={"X-Mock-Session": admin_tok})
+        assert adm_fl.status_code == 200
+        assert adm_fl.json().get("owner_floor_cu") == 2000.0
+        assert adm_fl.json().get("shared_protection", {}).get("owner_floor_cu") == 2000.0
+
+
+@pytest.mark.asyncio
+async def test_r3_persistent_emergency_stop_all_lock_restart_and_revision_checked_unlock(
+    app_context_factory,
+    mock_auth_plugin_factory,
+    tmp_path: Path,
+) -> None:
+    """BP-FE-BLK-03: Persistent stop-all lock survives restart, omitted for non-admins, clears only with matching rev + verified drain."""
+    plugin, plugin_spec = mock_auth_plugin_factory()
+    admin_tok, _ = plugin.issue_token("usr_admin_0001")
+    member_tok, _ = plugin.issue_token("usr_member_0003")
+    shared_db = tmp_path / "persistent_lock.db"
+
+    # Boot 1: start GPU -> stop-all -> verify lock persists & state visibility
+    async with app_context_factory(
+        db_path=shared_db,
+        env_overrides={"COLAB_AUTH_MODE": "plugin", "COLAB_AUTH_PLUGIN": plugin_spec},
+    ) as ctx1:
+        st_adm0 = (await ctx1.client.get("/api/v1/state", headers={"X-Mock-Session": admin_tok})).json()
+        assert st_adm0["emergency_stop_locked"] is False
+        assert st_adm0["drain_verified"] is True
+        assert isinstance(st_adm0["lock_revision"], int)
+
+        # Non-admin MUST NOT see emergency lock diagnostics
+        st_mem0 = (await ctx1.client.get("/api/v1/state", headers={"X-Mock-Session": member_tok})).json()
+        for k in ("emergency_stop_locked", "drain_verified", "lock_revision"):
+            assert k not in st_mem0
+
+        s1 = await ctx1.client.post(
+            "/api/v1/gpu/start",
+            headers={"X-Mock-Session": admin_tok},
+            json={"accelerator": "T4", "session_name": "lock-sess", "confirmed": True},
+        )
+        assert s1.status_code in {200, 202}
+
+        sa = await ctx1.client.post(
+            "/api/v1/gpu/stop-all",
+            headers={"X-Mock-Session": admin_tok},
+            json={"confirmed": True, "reason": "r3_lock_test"},
+        )
+        assert sa.status_code in {200, 202}
+
+        # Wait briefly for async stop-all to verify drain
+        for _ in range(30):
+            st_chk = (await ctx1.client.get("/api/v1/state", headers={"X-Mock-Session": admin_tok})).json()
+            if st_chk.get("emergency_stop_locked") and st_chk.get("drain_verified"):
+                break
+            await asyncio.sleep(0.05)
+        assert st_chk["emergency_stop_locked"] is True
+        assert st_chk["drain_verified"] is True
+        locked_rev = st_chk["lock_revision"]
+        assert locked_rev >= 1
+
+    # Boot 2 (simulated process restart on same DB): lock MUST survive & block starts!
+    async with app_context_factory(
+        db_path=shared_db,
+        env_overrides={"COLAB_AUTH_MODE": "plugin", "COLAB_AUTH_PLUGIN": plugin_spec},
+    ) as ctx2:
+        st_after = (await ctx2.client.get("/api/v1/state", headers={"X-Mock-Session": admin_tok})).json()
+        assert st_after["emergency_stop_locked"] is True
+        assert st_after["lock_revision"] == locked_rev
+
+        # Start blocked with 409 emergency_stop_locked
+        blocked = await ctx2.client.post(
+            "/api/v1/gpu/start",
+            headers={"X-Mock-Session": admin_tok},
+            json={"accelerator": "T4", "session_name": "after-restart", "confirmed": True},
+        )
+        assert blocked.status_code == 409
+        assert blocked.json()["error"]["code"] == "emergency_stop_locked"
+
+        # Non-admin cannot unlock -> 403
+        r_mem_unlock = await ctx2.client.post(
+            "/api/v1/gpu/emergency-lock/clear",
+            headers={"X-Mock-Session": member_tok},
+            json={"expected_lock_revision": locked_rev},
+        )
+        assert r_mem_unlock.status_code == 403
+
+        # Stale revision -> 409 lock_revision_conflict
+        r_stale = await ctx2.client.post(
+            "/api/v1/gpu/emergency-lock/clear",
+            headers={"X-Mock-Session": admin_tok},
+            json={"expected_lock_revision": locked_rev + 99},
+        )
+        assert r_stale.status_code == 409
+        assert r_stale.json()["error"]["code"] == "lock_revision_conflict"
+
+        # Pending operation blocks unlock -> 409 drain_not_verified
+        op_pending = await ctx2.state.repos.operations.create(
+            owner="usr_admin_0001",
+            op_type="stop",
+            status="PENDING",
+            target_session_id=None,
+            all_confirmed_stopped=False,
+            billing_may_continue=True,
+            result={},
+            provider_scope=ctx2.state.config.provider_scope,
+        )
+        r_undrained = await ctx2.client.post(
+            "/api/v1/gpu/emergency-lock/clear",
+            headers={"X-Mock-Session": admin_tok},
+            json={"expected_lock_revision": locked_rev},
+        )
+        assert r_undrained.status_code == 409
+        assert r_undrained.json()["error"]["code"] == "drain_not_verified"
+
+        # Mark operation terminal -> unlock succeeds with matching revision
+        await ctx2.state.repos.db.execute_write(
+            "UPDATE operations SET status = 'VERIFIED_STOPPED' WHERE id = ?",
+            (op_pending["operation_id"],),
+        )
+        r_clear = await ctx2.client.post(
+            "/api/v1/gpu/emergency-lock/clear",
+            headers={"X-Mock-Session": admin_tok},
+            json={"expected_lock_revision": locked_rev},
+        )
+        assert r_clear.status_code == 200
+        clear_body = r_clear.json()
+        assert clear_body["emergency_stop_locked"] is False
+        assert clear_body["drain_verified"] is True
+        assert clear_body["lock_revision"] == locked_rev + 1
+
+        # Start succeeds again after explicit unlock
+        s_ok = await ctx2.client.post(
+            "/api/v1/gpu/start",
+            headers={"X-Mock-Session": admin_tok},
+            json={"accelerator": "T4", "session_name": "post-unlock", "confirmed": True},
+        )
+        assert s_ok.status_code in {200, 202}
+
+
+@pytest.mark.asyncio
+async def test_r3_watchdog_explicit_cap_u_ge_q_vs_aggregate_cap_minus_g(
+    app_context_factory,
+) -> None:
+    """C-12: Explicit session cap triggers strictly at U >= Q (not Q - G); aggregate daily cap triggers at cap - G."""
+    async with app_context_factory() as ctx:
+        await ctx.state.repos.settings.patch({"daily_cu_cap": 100.0, "session_cu_cap": 10.0})
+        started = await ctx.client.post(
+            "/api/v1/gpu/start",
+            json={"accelerator": "L4", "cu_cap": 1.0, "session_name": "wd-ugq", "confirmed": True},
+        )
+        assert started.status_code in {200, 202}
+        sid = started.json()["session"]["id"]
+
+        # Set cu_used to 0.98 (which is > Q - G [1.0 - 0.04 = 0.96] but < Q [1.0]) -> MUST NOT stop!
+        await ctx.state.repos.db.execute_write(
+            "UPDATE sessions_ledger SET cu_used = ?, stop_buffer_uc = ? WHERE id = ?",
+            (0.98, 40_000, sid),
+        )
+        res1 = await ctx.state.watchdog.evaluate_once()
+        assert sid not in res1["stopped_sessions"], "Explicit session cap must trigger at U >= Q, not Q - G!"
+
+        # Set cu_used to 1.00 (U >= Q) -> MUST stop!
+        await ctx.state.repos.db.execute_write(
+            "UPDATE sessions_ledger SET cu_used = ?, stop_buffer_uc = ? WHERE id = ?",
+            (1.00, 40_000, sid),
+        )
+        res2 = await ctx.state.watchdog.evaluate_once()
+        assert sid in res2["stopped_sessions"]
+
+
 
 
 

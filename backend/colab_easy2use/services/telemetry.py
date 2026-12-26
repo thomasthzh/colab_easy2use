@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import math
 from collections import deque
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from ..config import Settings
@@ -13,6 +15,7 @@ from ..db.repositories import Repositories, now_ms
 from ..providers.base import ColabProvider, TelemetrySample
 from .budget import utc_midnight_ms
 from .events import EventBus
+from .usage_cache import UsageCache
 
 if TYPE_CHECKING:
     from .sessions import SessionService
@@ -20,6 +23,69 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _MS_PER_DAY = 86_400_000
+GPU_EMA_TAU_S: float = 30.0
+GPU_EMA_ENTER_PCT: float = 5.0
+GPU_EMA_ENTER_HOLD_MS: int = 15_000
+GPU_EMA_EXIT_PCT: float = 2.0
+GPU_EMA_EXIT_HOLD_MS: int = 60_000
+GPU_BURST_PCT: float = 25.0
+GPU_BURST_HOLD_MS: int = 90_000
+TELEMETRY_UNKNOWN_FUSE_MS: int = 600_000
+
+
+@dataclass
+class GpuEmaState:
+    """Time-adaptive GPU utilization EMA (alpha_t = 1 - exp(-dt / 30s)) with hysteresis & burst hold."""
+
+    ema: float | None = None
+    last_ts_ms: int | None = None
+    is_busy: bool = False
+    above_enter_since_ms: int | None = None
+    below_exit_since_ms: int | None = None
+    burst_hold_until_ms: int = 0
+
+    def update(self, util_pct: float, ts_ms: int, *, enter_pct: float = GPU_EMA_ENTER_PCT) -> tuple[float, bool]:
+        val = max(0.0, min(100.0, float(util_pct)))
+        if self.ema is None or self.last_ts_ms is None:
+            self.ema = val
+        else:
+            dt_s = max(0.0, (ts_ms - self.last_ts_ms) / 1000.0)
+            alpha = 1.0 - math.exp(-dt_s / GPU_EMA_TAU_S) if dt_s > 0 else 0.0
+            self.ema = (alpha * val) + ((1.0 - alpha) * self.ema)
+        self.last_ts_ms = ts_ms
+
+        if val >= GPU_BURST_PCT:
+            self.burst_hold_until_ms = max(self.burst_hold_until_ms, ts_ms + GPU_BURST_HOLD_MS)
+            self.is_busy = True
+            self.below_exit_since_ms = None
+            return round(self.ema, 3), True
+
+        if ts_ms < self.burst_hold_until_ms:
+            self.is_busy = True
+            self.below_exit_since_ms = None
+            return round(self.ema, 3), True
+
+        exit_pct = min(GPU_EMA_EXIT_PCT, enter_pct)
+        if not self.is_busy:
+            if self.ema >= enter_pct:
+                if self.above_enter_since_ms is None:
+                    self.above_enter_since_ms = ts_ms
+                if (ts_ms - self.above_enter_since_ms) >= GPU_EMA_ENTER_HOLD_MS:
+                    self.is_busy = True
+                    self.below_exit_since_ms = None
+            else:
+                self.above_enter_since_ms = None
+        else:
+            if self.ema <= exit_pct and val <= exit_pct:
+                if self.below_exit_since_ms is None:
+                    self.below_exit_since_ms = ts_ms
+                if (ts_ms - self.below_exit_since_ms) >= GPU_EMA_EXIT_HOLD_MS:
+                    self.is_busy = False
+                    self.above_enter_since_ms = None
+            else:
+                self.below_exit_since_ms = None
+
+        return round(self.ema, 3), self.is_busy
 
 
 async def record_split_accrual(
@@ -123,15 +189,33 @@ class TelemetryService:
         self.events = events
         self.max_samples = max_samples
         self._sessions: SessionService | None = None
+        self._usage_cache: UsageCache | None = None
 
         self._history: dict[str, deque[dict[str, Any]]] = {}
         self._global_history: deque[dict[str, Any]] = deque(maxlen=max_samples)
         self._task: asyncio.Task[None] | None = None
         self._stop_event = asyncio.Event()
         self._last_snapshot_by_session: dict[str, int] = {}
+        self._last_usage_fetched_at_ms: int = 0
+        self._ema_by_session: dict[str, GpuEmaState] = {}
+        self._unknown_since_by_session: dict[str, int] = {}
 
     def bind_sessions(self, sessions: SessionService) -> None:
         self._sessions = sessions
+
+    def bind_usage_cache(self, usage_cache: UsageCache) -> None:
+        self._usage_cache = usage_cache
+
+    def get_gpu_ema(self, session_id: str) -> float | None:
+        state = self._ema_by_session.get(session_id)
+        return state.ema if state is not None else None
+
+    def is_gpu_ema_busy(self, session_id: str) -> bool:
+        state = self._ema_by_session.get(session_id)
+        return bool(state.is_busy) if state is not None else False
+
+    def get_unknown_since(self, session_id: str) -> int | None:
+        return self._unknown_since_by_session.get(session_id)
 
     def get_history(
         self, session_id: str | None = None, *, limit: int = 60
@@ -151,6 +235,8 @@ class TelemetryService:
     def clear_session(self, session_id: str) -> None:
         self._history.pop(session_id, None)
         self._last_snapshot_by_session.pop(session_id, None)
+        self._ema_by_session.pop(session_id, None)
+        self._unknown_since_by_session.pop(session_id, None)
         if not self._history:
             self._global_history.clear()
 
@@ -186,8 +272,6 @@ class TelemetryService:
             or (ts - sample.ts) > stale_ms
         )
 
-        lock = self._sessions.get_lock(session_id) if self._sessions is not None else None
-
         async def _commit_probe() -> TelemetrySample | None:
             async with self.repos.db.transaction(immediate=True) as conn:
                 fresh = await self.repos.sessions.get(session_id, conn=conn)
@@ -209,6 +293,7 @@ class TelemetryService:
                 new_cu_used = round(prev_cu_exact + delta_cu, 6)
 
                 if is_stale_or_missing:
+                    self._unknown_since_by_session.setdefault(session_id, effective_ts)
                     # HARD INVARIANT: Invalidate EVERY sensor field on missing/stale sample and
                     # advance probe_generation + idle_reset_at so stale metrics can NEVER trigger stop!
                     updated = await self.repos.sessions.update(
@@ -323,7 +408,15 @@ class TelemetryService:
                     update_fields["idle_reset_at"] = max(int(prev_reset_at or 0), sample.ts)
                     update_fields["idle_since"] = sample.ts
 
-                if sample.gpu_util is not None and sample.gpu_util >= busy_threshold:
+                self._unknown_since_by_session.pop(session_id, None)
+                ema_state = self._ema_by_session.setdefault(session_id, GpuEmaState())
+                ema_val, ema_busy = (
+                    ema_state.update(sample.gpu_util, sample.ts, enter_pct=busy_threshold)
+                    if sample.gpu_util is not None
+                    else (None, False)
+                )
+
+                if (sample.gpu_util is not None and sample.gpu_util >= busy_threshold) or ema_busy:
                     update_fields["last_gpu_busy_at"] = sample.ts
                     update_fields["idle_since"] = None
 
@@ -350,28 +443,49 @@ class TelemetryService:
                     )
 
             api_point = sample.to_api_dict()
+            if ema_val is not None:
+                api_point["gpu_util_ema"] = ema_val
             self._history.setdefault(session_id, deque(maxlen=self.max_samples)).append(api_point)
             self._global_history.append(api_point)
 
-            # Per-session periodic usage snapshot every 30s for analytics charts
+            # Singleflight UsageCache snapshot every 60s — persist ONLY when UsageCache actually refreshed!
             last_snap = self._last_snapshot_by_session.get(session_id, 0)
-            if ts - last_snap >= 30_000:
+            if ts - last_snap >= 60_000:
                 self._last_snapshot_by_session[session_id] = ts
                 with contextlib.suppress(Exception):
-                    usage = await self.provider.get_usage()
-                    await self.repos.cu_snapshots.record(
-                        session_id=session_id,
-                        sampled_at=ts,
-                        balance=usage.balance,
-                        rate_per_hour=float(session.get("rate_per_hour") or 0.0),
-                        delta=0.0,
-                        source="telemetry",
-                        sample_key=f"tel:{session_id}:{ts // 30_000}",
-                    )
+                    rate = float(session.get("rate_per_hour") or 0.0)
+                    should_record = True
+                    if self._usage_cache is not None:
+                        prev_fetched_ms = int(self._usage_cache.stats().get("fetched_at_ms") or 0)
+                        usage = await self._usage_cache.get(
+                            active_rate_per_hour=rate,
+                            active_sessions=1,
+                            now_ms=ts,
+                        )
+                        cur_fetched_ms = int(self._usage_cache.stats().get("fetched_at_ms") or 0)
+                        if cur_fetched_ms <= 0 or (
+                            cur_fetched_ms == prev_fetched_ms
+                            and cur_fetched_ms == self._last_usage_fetched_at_ms
+                        ):
+                            should_record = False
+                        else:
+                            self._last_usage_fetched_at_ms = cur_fetched_ms
+                    else:
+                        usage = await self.provider.get_usage()
+                    if should_record:
+                        await self.repos.cu_snapshots.record(
+                            session_id=session_id,
+                            sampled_at=ts,
+                            balance=usage.balance,
+                            rate_per_hour=rate,
+                            delta=0.0,
+                            source="usage_poll",
+                            sample_key=f"tel:{session_id}:{ts // 60_000}",
+                        )
             return sample
 
-        if lock is not None:
-            async with lock:
+        if self._sessions is not None:
+            async with self._sessions.session_lock(session_id):
                 return await _commit_probe()
         return await _commit_probe()
 
@@ -388,7 +502,6 @@ class TelemetryService:
             sid = sess["id"]
             if not (sess.get("started_at") or sess.get("created_at")):
                 continue
-            lock = self._sessions.get_lock(sid) if self._sessions is not None else None
 
             async def _accrue_one() -> bool:
                 async with self.repos.db.transaction(immediate=True) as conn:
@@ -432,8 +545,8 @@ class TelemetryService:
                     return True
 
             try:
-                if lock is not None:
-                    async with lock:
+                if self._sessions is not None:
+                    async with self._sessions.session_lock(sid):
                         if await _accrue_one():
                             accrued += 1
                 else:
@@ -449,6 +562,15 @@ class TelemetryService:
             provider_scope=self.settings.provider_scope,
             include_external=False,
         )
+        active_ids = {str(s["id"]) for s in running}
+        stale_keys = (
+            set(self._history.keys())
+            | set(self._last_snapshot_by_session.keys())
+            | set(self._ema_by_session.keys())
+            | set(self._unknown_since_by_session.keys())
+        ) - active_ids
+        for dead_sid in stale_keys:
+            self.clear_session(dead_sid)
         samples: list[TelemetrySample] = []
         for sess in running:
             try:

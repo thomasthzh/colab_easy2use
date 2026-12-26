@@ -1,0 +1,274 @@
+/*
+ * colab_easy2use v2.1 — Single Source of Truth Design Tokens
+ * Precision AI Lab Instrument (Light: Warm Lab Paper [Default] / Dark: Graphite Charcoal)
+ *
+ * Distribution & Cache Contract (Section 0.3 A2 / Section 6.1):
+ * - Served at fixed path /assets/design-tokens.css with:
+ *     Cache-Control: public, max-age=0, must-revalidate + strong ETag
+ * - Also server-side inlined into standalone auth/admin/status templates.
+ *
+ * Contrast Verification (WCAG 2.2 on worst-case --bg-subtle):
+ * - --border-control: Light #676D77 (4.01:1 on #E2E2DC, 5.21:1 on #FFFFFF) >= 3.5:1
+ *                     Dark  #818894 (4.41:1 on #202329, 5.25:1 on #111214) >= 3.5:1
+ * - --text-muted:     Light #575E69 (5.03:1 on #E2E2DC, 6.54:1 on #FFFFFF) >= 4.5:1
+ *                     Dark  #8D94A1 (5.16:1 on #202329, 6.14:1 on #111214) >= 4.5:1
+ */
+
+:root {
+  /* Typography (local/system stack, zero external CDN) */
+  --font-sans: "Inter", "PingFang SC", "HarmonyOS Sans SC", "Noto Sans SC",
+    "Microsoft YaHei", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas,
+    "Liberation Mono", monospace;
+
+  /* Geometry & Spacing Scale (4/8/12/16/20/24/32px) */
+  --radius-badge: 4px;
+  --radius-control: 6px;
+  --radius-panel: 10px;
+  --radius-modal: 12px;
+
+  /* Dual-State Shell Geometry (excluding env(safe-area-inset-*)) */
+  --header-h: 52px;
+  --dock-h: 56px;
+  --billing-bar-h: 48px;
+  --telemetry-bar-h: 36px;
+  --shell-mobile-idle-h: 108px;
+  --shell-mobile-active-h: 156px;
+
+  /* Strict Stacking Order: z-toast (45) < z-modal (50) < z-palette (60) */
+  --z-base: 0;
+  --z-sticky: 20;
+  --z-header: 30;
+  --z-dock: 35;
+  --z-drawer: 40;
+  --z-toast: 45;
+  --z-modal: 50;
+  --z-sheet: 55;
+  --z-palette: 60;
+
+  /* Restrained Instrument Motion Tokens (compositor-only opacity/transform) */
+  --dur-instant: 0ms;
+  --dur-micro: 100ms;
+  --dur-ui: 140ms;
+  --dur-panel: 180ms;
+  --ease-instrument: cubic-bezier(0.2, 0, 0, 1);
+}
+
+/* =========================================================================
+ * LIGHT THEME — Warm Lab Paper (Canonical Default)
+ * ========================================================================= */
+:root,
+html.light,
+html[data-theme="light"] {
+  color-scheme: light;
+
+  /* L0..L3 Neutral Surfaces */
+  --bg-canvas: #F5F5F3;
+  --bg-surface: #FFFFFF;
+  --bg-elevated: #ECECE8;
+  --bg-subtle: #E2E2DC;
+
+  /* Drafting-Paper 24px Micro-Dot Canvas (pure SVG data-URI, zero CSS gradients) */
+  --canvas-grid-bg: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24'%3E%3Ccircle cx='1' cy='1' r='0.95' fill='%23121316' fill-opacity='0.095'/%3E%3C/svg%3E");
+
+  /* Borders & Controls */
+  --border-subtle: #E5E6E9;
+  --border-default: #D4D7DD;
+  --border-control: #676D77;
+
+  /* Text Hierarchy */
+  --text-primary: #121316;
+  --text-secondary: #42464F;
+  --text-muted: #575E69;
+
+  /* Geist Monochrome Ink Primary CTA (>= 16.8:1) */
+  --cta-bg: #121316;
+  --cta-fg: #FFFFFF;
+  --cta-hover-bg: #262930;
+
+  /* Focus, Selection & Slider Accent */
+  --accent-primary: #0E6BA8;
+  --focus-ring: #0E6BA8;
+
+  /* Single-Meaning Semantic Signals (A3) */
+  --sig-sim: #5548B8;
+  --sig-sim-soft: rgba(85, 72, 184, 0.10);
+
+  --sig-live: #137333;
+  --sig-live-soft: rgba(19, 115, 51, 0.10);
+
+  /* Active GPU Billing Burn ONLY — never reuse for approvals */
+  --sig-active: #B53808;
+  --sig-active-soft: rgba(181, 56, 8, 0.11);
+
+  /* Dedicated Approval / Non-Billing Notice Blue */
+  --sig-notice: #1D4ED8;
+  --sig-notice-soft: rgba(29, 78, 216, 0.10);
+
+  --sig-warn: #925600;
+  --sig-warn-soft: rgba(146, 86, 0, 0.11);
+
+  --sig-danger: #B42332;
+  --sig-danger-soft: rgba(180, 35, 50, 0.10);
+  --sig-danger-solid: #B42332;
+  --sig-danger-solid-fg: #FFFFFF;
+
+  /* Badge Foreground Ink Tokens (>= 5.31:1 across all 4 surfaces) */
+  --ink-sim: #43389C;
+  --ink-live: #0D5C28;
+  --ink-active: #932C05;
+  --ink-notice: #1740B0;
+  --ink-warn: #774400;
+  --ink-danger: #961C29;
+
+  /* Colorblind-Safe Discrete Series (5-way) */
+  --viz-1: #005B93;
+  --viz-2: #954600;
+  --viz-3: #6638AB;
+  --viz-4: #006852;
+  --viz-5: #982954;
+
+  /* Monotonic Sequential Heatmap Scale */
+  --heat-1: #EFF6FF;
+  --heat-2: #ABCFEA;
+  --heat-3: #76ADD4;
+  --heat-4: #377CA9;
+  --heat-5: #13466D;
+
+  /* Fixed-Zero Bipolar Diverging Scale (Negative=Orange, Zero=Neutral, Positive=Blue) */
+  --div-neg: #C2410C;
+  --div-zero: #F5F5F3;
+  --div-pos: #174F92;
+
+  /* Brand Node Accent, Tactile Card-Stock Depth & Hardware Control Lip */
+  --brand-node: var(--sig-sim);
+  --panel-shadow: 0 2px 0 rgba(18, 19, 22, 0.06), 0 1px 2px rgba(18, 19, 22, 0.04);
+  --btn-sec-shadow: 0 1px 0 rgba(18, 19, 22, 0.09);
+}
+
+/* =========================================================================
+ * DARK THEME — Graphite Charcoal
+ * ========================================================================= */
+html.dark,
+html[data-theme="dark"] {
+  color-scheme: dark;
+
+  /* L0..L3 Neutral Surfaces (C <= 0.010, zero deep-blue tint) */
+  --bg-canvas: #090A0B;
+  --bg-surface: #111214;
+  --bg-elevated: #181A1E;
+  --bg-subtle: #202329;
+
+  /* Drafting-Grid 24px Micro-Dot Canvas (crisp silver pinpoints on graphite) */
+  --canvas-grid-bg: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24'%3E%3Ccircle cx='1' cy='1' r='0.95' fill='%23EDEDEF' fill-opacity='0.075'/%3E%3C/svg%3E");
+
+  /* Borders & Controls */
+  --border-subtle: rgba(255, 255, 255, 0.08);
+  --border-default: #2E3138;
+  --border-control: #818894;
+
+  /* Text Hierarchy */
+  --text-primary: #EDEDEF;
+  --text-secondary: #A7ACB6;
+  --text-muted: #8D94A1;
+
+  /* Geist Monochrome Ink Primary CTA (>= 16.8:1) */
+  --cta-bg: #EDEDEF;
+  --cta-fg: #090A0B;
+  --cta-hover-bg: #FFFFFF;
+
+  /* Focus, Selection & Slider Accent */
+  --accent-primary: #52B3D0;
+  --focus-ring: #52B3D0;
+
+  /* Single-Meaning Semantic Signals (A3) */
+  --sig-sim: #B4ACFF;
+  --sig-sim-soft: rgba(180, 172, 255, 0.14);
+
+  --sig-live: #22C55E;
+  --sig-live-soft: rgba(34, 197, 94, 0.14);
+
+  /* Active GPU Billing Burn ONLY — never reuse for approvals */
+  --sig-active: #F97316;
+  --sig-active-soft: rgba(249, 115, 22, 0.15);
+
+  /* Dedicated Approval / Non-Billing Notice Blue */
+  --sig-notice: #60A5FA;
+  --sig-notice-soft: rgba(96, 165, 250, 0.15);
+
+  --sig-warn: #F2BC64;
+  --sig-warn-soft: rgba(242, 188, 100, 0.15);
+
+  --sig-danger: #F05D64;
+  --sig-danger-soft: rgba(240, 93, 100, 0.15);
+  --sig-danger-solid: #C82838;
+  --sig-danger-solid-fg: #FFFFFF;
+
+  /* Badge Foreground Ink Tokens (>= 5.56:1 across all 4 surfaces) */
+  --ink-sim: #C4BDFF;
+  --ink-live: #4ADE80;
+  --ink-active: #FB923C;
+  --ink-notice: #93C5FD;
+  --ink-warn: #F6C978;
+  --ink-danger: #FF858B;
+
+  /* Colorblind-Safe Discrete Series (5-way) */
+  --viz-1: #67D5FF;
+  --viz-2: #FFC661;
+  --viz-3: #C4ACFF;
+  --viz-4: #63DBAF;
+  --viz-5: #FFA1BE;
+
+  /* Monotonic Sequential Heatmap Scale */
+  --heat-1: #243247;
+  --heat-2: #41658A;
+  --heat-3: #5999BF;
+  --heat-4: #8FCEF0;
+  --heat-5: #DAF5FF;
+
+  /* Fixed-Zero Bipolar Diverging Scale (Negative=Orange, Zero=Neutral, Positive=Blue) */
+  --div-neg: #FB923C;
+  --div-zero: #181A1E;
+  --div-pos: #67B7FF;
+
+  /* Brand Node Accent, Specular Panel Bevel & Hardware Control Lip */
+  --brand-node: var(--sig-sim);
+  --panel-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.07), 0 2px 0 rgba(0, 0, 0, 0.35);
+  --btn-sec-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 1px 0 rgba(0, 0, 0, 0.32);
+}
+
+/* =========================================================================
+ * ACCESSIBILITY MEDIA QUERIES
+ * ========================================================================= */
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --dur-micro: 0.01ms;
+    --dur-ui: 0.01ms;
+    --dur-panel: 0.01ms;
+  }
+
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+@media (forced-colors: active) {
+  :root,
+  html.dark,
+  html.light,
+  html[data-theme="dark"],
+  html[data-theme="light"] {
+    --canvas-grid-bg: none;
+    --border-subtle: CanvasText;
+    --border-default: CanvasText;
+    --border-control: ButtonBorder;
+    --focus-ring: Highlight;
+    --cta-bg: ButtonFace;
+    --cta-fg: ButtonText;
+  }
+}

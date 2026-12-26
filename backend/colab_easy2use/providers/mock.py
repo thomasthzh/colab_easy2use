@@ -36,7 +36,7 @@ class MockColabProvider:
     def __init__(
         self,
         *,
-        initial_balance: float = 2499.11,
+        initial_balance: float = 1000.00,
         fault_mode: str | None = None,
         unavailable_accelerators: set[str] | None = None,
         allocate_delay_s: float = 0.0,

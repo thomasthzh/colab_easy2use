@@ -1,4 +1,4 @@
-"""Visual Dataset Studio service: owner-scoped CRUD, strict JSONL/Alpaca/ShareGPT validator, SHA-256."""
+"""Visual Dataset Studio service: owner-scoped CRUD, OCC revision, immutable snapshots, strict JSONL validator."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ STARTER_ALPACA_ROWS: tuple[dict[str, str], ...] = (
     {
         "instruction": "Explain what LoRA (Low-Rank Adaptation) does during LLM fine-tuning in two clear sentences.",
         "input": "",
-        "output": "LoRA freezes the pretrained model weights and injects trainable low-rank decomposition matrices (A and B) into target linear layers. This cuts trainable parameters by over 98% while matching full fine-tuning quality on task adaptation.",
+        "output": "LoRA freezes the pretrained model weights and injects trainable low-rank decomposition matrices (A and B) into target linear layers. This significantly lowers trainable parameters relative to the targeted layers while matching full fine-tuning quality on task adaptation.",
     },
     {
         "instruction": "Calculate the LoRA scaling factor given rank r and alpha.",
@@ -25,7 +25,7 @@ STARTER_ALPACA_ROWS: tuple[dict[str, str], ...] = (
     {
         "instruction": "When should you prefer NF4 QLoRA over FP16 LoRA on a 16GB T4 GPU?",
         "input": "Model size: 7B parameters, sequence length: 2048",
-        "output": "On a 16GB T4, FP16 weights alone require ~14 GB, leaving insufficient headroom for gradients and activations. NF4 QLoRA reduces base weights to ~4.1 GB so 7B fine-tuning fits comfortably with room for KV cache and batch activations.",
+        "output": "On a 16GB T4, FP16 weights alone require ~14 GB, leaving insufficient headroom for gradients and activations. NF4 QLoRA reduces base weights to ~4.1 GB so 7B fine-tuning fits comfortably with room for activations and optimizer states.",
     },
     {
         "instruction": "用通俗易懂的语言解释显存中的 KV Cache 是什么，为什么长上下文会显著增加显存占用？",
@@ -40,7 +40,7 @@ STARTER_ALPACA_ROWS: tuple[dict[str, str], ...] = (
     {
         "instruction": "Recommend a GPU tier for running ComfyUI Flux image generation efficiently.",
         "input": "Budget-conscious single user",
-        "output": "An NVIDIA L4 (24 GB VRAM, 1.60 CU/hr) offers the best balance of cost and VRAM headroom for quantized Flux and SDXL workflows without triggering OOM errors.",
+        "output": "An NVIDIA L4 (24 GB VRAM, 1.60 CU/hr) offers a balanced cost and VRAM headroom for quantized Flux and SDXL workflows without triggering OOM errors.",
     },
     {
         "instruction": "Explain why gradient checkpointing saves VRAM during training.",
@@ -59,8 +59,30 @@ def _reject_non_finite(token: str) -> Any:
     raise ValueError(f"Non-standard JSON constant '{token}' is not allowed in strict JSONL.")
 
 
+def _detect_duplicate_keys(line: str) -> tuple[Any, bool]:
+    has_dup = False
+
+    def _pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        nonlocal has_dup
+        seen: set[str] = set()
+        out: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in seen:
+                has_dup = True
+            seen.add(k)
+            out[k] = v
+        return out
+
+    obj = json.loads(
+        line,
+        parse_constant=_reject_non_finite,
+        object_pairs_hook=_pairs_hook,
+    )
+    return obj, has_dup
+
+
 def validate_dataset_content(fmt: str, content_text: str) -> dict[str, Any]:
-    """Strictly validate JSONL / Alpaca / ShareGPT content line by line (rejecting NaN/Infinity)."""
+    """Strictly validate JSONL / Alpaca / ShareGPT content line by line (rejecting NaN/Infinity & detecting duplicate keys)."""
     normalized_fmt = (fmt or "").strip().lower()
     if normalized_fmt not in VALID_DATASET_FORMATS:
         return {
@@ -69,6 +91,7 @@ def validate_dataset_content(fmt: str, content_text: str) -> dict[str, Any]:
             "total_rows": 0,
             "valid_rows": 0,
             "invalid_rows": 0,
+            "duplicate_key_lines": [],
             "errors": [
                 {
                     "line": 1,
@@ -90,6 +113,7 @@ def validate_dataset_content(fmt: str, content_text: str) -> dict[str, Any]:
             "total_rows": 0,
             "valid_rows": 0,
             "invalid_rows": 0,
+            "duplicate_key_lines": [],
             "errors": [{"line": 1, "message": "Dataset content is empty."}],
             "sha256": digest,
             "size_bytes": len(raw_bytes),
@@ -97,6 +121,7 @@ def validate_dataset_content(fmt: str, content_text: str) -> dict[str, Any]:
 
     lines = raw_text.splitlines()
     errors: list[dict[str, Any]] = []
+    duplicate_key_lines: list[int] = []
     total_rows = 0
     valid_rows = 0
 
@@ -106,7 +131,7 @@ def validate_dataset_content(fmt: str, content_text: str) -> dict[str, Any]:
             continue
         total_rows += 1
         try:
-            obj = json.loads(stripped, parse_constant=_reject_non_finite)
+            obj, has_dup = _detect_duplicate_keys(stripped)
         except (json.JSONDecodeError, ValueError) as exc:
             msg = (
                 f"Invalid JSON syntax at col {exc.colno}: {exc.msg}"
@@ -115,6 +140,9 @@ def validate_dataset_content(fmt: str, content_text: str) -> dict[str, Any]:
             )
             errors.append({"line": line_no, "message": msg})
             continue
+
+        if has_dup:
+            duplicate_key_lines.append(line_no)
 
         if not isinstance(obj, dict):
             errors.append(
@@ -138,6 +166,8 @@ def validate_dataset_content(fmt: str, content_text: str) -> dict[str, Any]:
         "total_rows": total_rows,
         "valid_rows": valid_rows,
         "invalid_rows": invalid_rows,
+        "duplicate_key_lines": duplicate_key_lines,
+        "has_duplicate_keys": len(duplicate_key_lines) > 0,
         "errors": errors,
         "sha256": digest,
         "size_bytes": len(raw_bytes),
@@ -186,7 +216,7 @@ def starter_alpaca_jsonl() -> str:
 
 
 class DatasetService:
-    """Owner-scoped CRUD and validation service for Visual Dataset Studio."""
+    """Owner-scoped CRUD, OCC revision checking, and content-addressed snapshot binding."""
 
     def __init__(self, repos: Repositories, events: EventBus) -> None:
         self.repos = repos
@@ -252,6 +282,8 @@ class DatasetService:
         name: str | None = None,
         fmt: str | None = None,
         content_text: str | None = None,
+        expected_revision: int | None = None,
+        require_revision: bool = False,
         expected_updated_at: int | None = None,
         expected_sha256: str | None = None,
     ) -> dict[str, Any] | None:
@@ -283,6 +315,8 @@ class DatasetService:
                 "content_text": target_content,
                 "validation_errors": report["errors"],
             },
+            expected_revision=expected_revision,
+            require_revision=require_revision,
             expected_updated_at=expected_updated_at,
             expected_sha256=expected_sha256,
         )
@@ -294,13 +328,28 @@ class DatasetService:
                 entity_id=dataset_id,
                 owner=owner,
                 message=f"Updated dataset '{target_name}' ({report['valid_rows']}/{report['total_rows']} valid)",
-                payload={"sha256": report["sha256"], "valid": report["valid"], "owner": owner},
+                payload={
+                    "sha256": report["sha256"],
+                    "valid": report["valid"],
+                    "revision": updated.get("revision"),
+                    "owner": owner,
+                },
             )
         return updated
 
-    async def delete_dataset(self, dataset_id: str) -> bool:
+    async def delete_dataset(
+        self,
+        dataset_id: str,
+        *,
+        expected_revision: int | None = None,
+        require_revision: bool = False,
+    ) -> bool:
         existing = await self.repos.datasets.get(dataset_id)
-        deleted = await self.repos.datasets.delete(dataset_id)
+        deleted = await self.repos.datasets.delete(
+            dataset_id,
+            expected_revision=expected_revision,
+            require_revision=require_revision,
+        )
         if deleted:
             owner = str(existing.get("owner") or "local") if existing else None
             await self.events.publish(

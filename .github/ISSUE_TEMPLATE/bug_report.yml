@@ -1,0 +1,58 @@
+name: Bug Report
+description: Report a reproducible defect in colab_easy2use (please verify in COLAB_MOCK_MODE=1 whenever possible).
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting a bug! Please **never** paste real OAuth tokens, cookies, private hostnames, or credentials.
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Concise description of the unexpected behavior and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction Steps (0-CU Mock Mode Preferred)
+      description: Exact commands, API payloads, or UI clicks to reproduce the issue.
+      placeholder: |
+        1. Run `COLAB_MOCK_MODE=1 colab-easy2use serve --mock`
+        2. Navigate to ...
+        3. Observe ...
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Affected Area
+      options:
+        - Backend API / CU Safety / Watchdog
+        - Frontend SPA / Mobile Shell / Accessibility
+        - 0-CU Learning Studio / Golden Math / Marimo Labs
+        - Auth / Reverse Proxy / SSE / WebSocket
+        - SQLite Migrations / Backup & Restore / Docker
+    validations:
+      required: true
+  - type: textarea
+    id: env
+    attributes:
+      label: Environment
+      description: OS, Python version, Node version, auth mode (`none | token | forward_auth | plugin`), and browser.
+      placeholder: |
+        - OS:
+        - Python:
+        - Node:
+        - colab_easy2use version: 2.1.0
+        - Auth mode:
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Redacted Logs / Diagnostics
+      description: Output of `colab-easy2use ops doctor --json` or redacted error envelope (`diag_code`, `request_id`).
+      render: text

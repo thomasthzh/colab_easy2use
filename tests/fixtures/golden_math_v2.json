@@ -1,0 +1,2843 @@
+{
+  "schema_version": "2.1",
+  "description": "Cross-language (TypeScript/Python) 58 golden math, integer uCU quote, & ExperimentSpec verification fixtures for colab_easy2use v2.1 (CONTRACT-00 / Wave 0).",
+  "case_count": 58,
+  "domain_counts": {
+    "lora": 13,
+    "vram": 20,
+    "diffusion": 11,
+    "jsonl": 7,
+    "experiment_spec": 7
+  },
+  "default_tolerances": {
+    "integer_error": 0,
+    "float_abs_tol": 1e-06,
+    "float_rel_tol": 0.001
+  },
+  "cases": [
+    {
+      "id": "lora_01_qwen25_7b_qkvo_r64_std",
+      "domain": "lora",
+      "evidence_level": "exact",
+      "description": "Qwen2.5-7B Q/K/V/O (GQA heterogeneous projections) r=64 alpha=128 standard LoRA exact 40,370,176 params & 77.0 MiB BF16 adapter",
+      "input": {
+        "model_id": "Qwen/Qwen2.5-7B-Instruct",
+        "num_layers": 28,
+        "hidden_size": 3584,
+        "kv_dim": 512,
+        "intermediate_size": 18944,
+        "total_model_params": 7615616512,
+        "target_modules": [
+          "q_proj",
+          "k_proj",
+          "v_proj",
+          "o_proj"
+        ],
+        "rank": 64,
+        "alpha": 128.0,
+        "rs_lora": false
+      },
+      "expected": {
+        "trainable_params": 40370176,
+        "target_base_params": 822083584,
+        "total_model_params": 7615616512,
+        "scaling_factor": 2.0,
+        "adapter_bf16_bytes": 80740352,
+        "adapter_bf16_mib": 77.0,
+        "adapter_grad_fp32_bytes": 161480704,
+        "adapter_adamw_moments_bytes": 322961408,
+        "ratio_vs_target_pct": 4.910714,
+        "ratio_vs_total_pct": 0.530097
+      },
+      "tolerance": {
+        "exact_int_fields": [
+          "trainable_params",
+          "target_base_params",
+          "adapter_bf16_bytes",
+          "adapter_grad_fp32_bytes",
+          "adapter_adamw_moments_bytes"
+        ],
+        "abs_tol": 1e-06,
+        "rel_tol": 0.001
+      }
+    },
+    {
+      "id": "lora_02_qwen25_7b_all7_r64_std",
+      "domain": "lora",
+      "evidence_level": "exact",
+      "description": "Qwen2.5-7B all 7 linear modules (Q/K/V/O + gate/up/down) r=64 standard LoRA exact 161,480,704 params & 308.0 MiB BF16 adapter",
+      "input": {
+        "model_id": "Qwen/Qwen2.5-7B-Instruct",
+        "num_layers": 28,
+        "hidden_size": 3584,
+        "kv_dim": 512,
+        "intermediate_size": 18944,
+        "total_model_params": 7615616512,
+        "target_modules": [
+          "q_proj",
+          "k_proj",
+          "v_proj",
+          "o_proj",
+          "gate_proj",
+          "up_proj",
+          "down_proj"
+        ],
+        "rank": 64,
+        "alpha": 128.0,
+        "rs_lora": false
+      },
+      "expected": {
+        "trainable_params": 161480704,
+        "target_base_params": 6525288448,
+        "total_model_params": 7615616512,
+        "scaling_factor": 2.0,
+        "adapter_bf16_bytes": 322961408,
+        "adapter_bf16_mib": 308.0,
+        "adapter_grad_fp32_bytes": 645922816,
+        "adapter_adamw_moments_bytes": 1291845632,
+        "ratio_vs_target_pct": 2.474691,
+        "ratio_vs_total_pct": 2.120389
+      },
+      "tolerance": {
+        "exact_int_fields": [
+          "trainable_params",
+          "target_base_params",
+          "adapter_bf16_bytes"
+        ],
+        "abs_tol": 1e-06,
+        "rel_tol": 0.001
+      }
+    },
+    {
+      "id": "lora_03_qwen25_7b_all7_r16_rslora",
+      "domain": "lora",
+      "evidence_level": "exact",
+      "description": "Qwen2.5-7B all 7 modules r=16 alpha=32 rsLoRA scaling s=alpha/sqrt(r)=8.0",
+      "input": {
+        "model_id": "Qwen/Qwen2.5-7B-Instruct",
+        "num_layers": 28,
+        "hidden_size": 3584,
+        "kv_dim": 512,
+        "intermediate_size": 18944,
+        "total_model_params": 7615616512,
+        "target_modules": [
+          "q_proj",
+          "k_proj",
+          "v_proj",
+          "o_proj",
+          "gate_proj",
+          "up_proj",
+          "down_proj"
+        ],
+        "rank": 16,
+        "alpha": 32.0,
+        "rs_lora": true
+      },
+      "expected": {
+        "trainable_params": 40370176,
+        "target_base_params": 6525288448,
+        "total_model_params": 7615616512,
+        "scaling_factor": 8.0,
+        "adapter_bf16_bytes": 80740352,
+        "adapter_bf16_mib": 77.0,
+        "ratio_vs_target_pct": 0.618673,
+        "ratio_vs_total_pct": 0.530097
+      },
+      "tolerance": {
+        "exact_int_fields": [
+          "trainable_params",
+          "adapter_bf16_bytes"
+        ],
+        "abs_tol": 1e-06,
+        "rel_tol": 0.001
+      }
+    },
+    {
+      "id": "lora_04_qwen25_7b_qkvo_r64_rslora",
+      "domain": "lora",
+      "evidence_level": "exact",
+      "description": "Qwen2.5-7B Q/K/V/O r=64 alpha=32 rsLoRA scaling s=32/sqrt(64)=4.0 vs standard 0.5",
+      "input": {
+        "model_id": "Qwen/Qwen2.5-7B-Instruct",
+        "num_layers": 28,
+        "hidden_size": 3584,
+        "kv_dim": 512,
+        "intermediate_size": 18944,
+        "total_model_params": 7615616512,
+        "target_modules": [
+          "q_proj",
+          "k_proj",
+          "v_proj",
+          "o_proj"
+        ],
+        "rank": 64,
+        "alpha": 32.0,
+        "rs_lora": true
+      },
+      "expected": {
+        "trainable_params": 40370176,
+        "target_base_params": 822083584,
+        "scaling_factor": 4.0,
+        "standard_scaling_factor": 0.5,
+        "adapter_bf16_bytes": 80740352,
+        "adapter_bf16_mib": 77.0
+      },
+      "tolerance": {
+        "exact_int_fields": [
+          "trainable_params",
+          "adapter_bf16_bytes"
+        ],
+        "abs_tol": 1e-06,
+        "rel_tol": 0.001
+      }
+    },
+    {
+      "id": "lora_05_llama3_8b_gqa_qkvo_r16",
+      "domain": "lora",
+      "evidence_level": "exact",
+      "description": "Llama-3-8B GQA (h=4096, d_kv=1024, L=32) Q/K/V/O r=16 exact 13,631,488 params & 26.0 MiB BF16",
+      "input": {
+        "model_id": "meta-llama/Llama-3-8B-Instruct",
+        "num_layers": 32,
+        "hidden_size": 4096,
+        "kv_dim": 1024,
+        "intermediate_size": 14336,
+        "total_model_params": 8030261248,
+        "target_modules": [
+          "q_proj",
+          "k_proj",
+          "v_proj",
+          "o_proj"
+        ],
+        "rank": 16,
+        "alpha": 32.0,
+        "rs_lora": false
+      },
+      "expected": {
+        "trainable_params": 13631488,
+        "target_base_params": 1342177280,
+        "total_model_params": 8030261248,
+        "scaling_factor": 2.0,
+        "adapter_bf16_bytes": 27262976,
+        "adapter_bf16_mib": 26.0,
+        "ratio_vs_target_pct": 1.015625,
+        "ratio_vs_total_pct": 0.169751
+      },
+      "tolerance": {
+        "exact_int_fields": [
+          "trainable_params",
+          "target_base_params",
+          "adapter_bf16_bytes"
+        ],
+        "abs_tol": 1e-06,
+        "rel_tol": 0.001
+      }
+    },
+    {
+      "id": "lora_06_heterogeneous_per_layer_ranks",
+      "domain": "lora",
+      "evidence_level": "exact",
+      "description": "True heterogeneous double-sum sum_l sum_m r_lm*(d_in_lm + d_out_lm) across mixed layers & ranks",
+      "input": {
+        "layers": [
+          {
+            "layer": 0,
+            "modules": [
+              {
+                "name": "q_proj",
+                "d_in": 3584,
+                "d_out": 3584,
+                "rank": 16
+              },
+              {
+                "name": "k_proj",
+                "d_in": 3584,
+                "d_out": 512,
+                "rank": 8
+              }
+            ]
+          },
+          {
+            "layer": 1,
+            "modules": [
+              {
+                "name": "q_proj",
+                "d_in": 3584,
+                "d_out": 3584,
+                "rank": 32
+              },
+              {
+                "name": "gate_proj",
+                "d_in": 3584,
+                "d_out": 18944,
+                "rank": 16
+              }
+            ]
+          }
+        ],
+        "alpha": 32.0,
+        "rs_lora": false
+      },
+      "expected": {
+        "trainable_params": 737280,
+        "target_base_params": 95420416,
+        "adapter_bf16_bytes": 1474560,
+        "adapter_bf16_mib": 1.40625,
+        "ratio_vs_target_pct": 0.772665
+      },
+      "tolerance": {
+        "exact_int_fields": [
+          "trainable_params",
+          "target_base_params",
+          "adapter_bf16_bytes"
+        ],
+        "abs_tol": 1e-06,
+        "rel_tol": 0.001
+      }
+    },
+    {
+      "id": "lora_07_matrix_4x4_standard_lora",
+      "domain": "lora",
+      "evidence_level": "exact",
+      "description": "4x4 matrix lab exact algebra: DeltaW = (alpha/r) * B @ A and W_prime = W0 + DeltaW (distinct from DeltaW)",
+      "input": {
+        "W0": [
+          [
+            1.0,
+            -0.5,
+            0.25,
+            0.0
+          ],
+          [
+            0.5,
+            1.0,
+            -0.25,
+            0.75
+          ],
+          [
+            -0.5,
+            0.25,
+            1.0,
+            -0.5
+          ],
+          [
+            0.0,
+            -0.75,
+            0.5,
+            1.0
+          ]
+        ],
+        "B": [
+          [
+            0.5,
+            -0.25
+          ],
+          [
+            0.25,
+            0.5
+          ],
+          [
+            -0.5,
+            0.25
+          ],
+          [
+            0.0,
+            -0.5
+          ]
+        ],
+        "A": [
+          [
+            1.0,
+            0.0,
+            -0.5,
+            0.5
+          ],
+          [
+            -0.5,
+            1.0,
+            0.5,
+            0.0
+          ]
+        ],
+        "rank": 2,
+        "alpha": 4.0,
+        "rs_lora": false
+      },
+      "expected": {
+        "scaling_factor": 2.0,
+        "delta_W": [
+          [
+            1.25,
+            -0.5,
+            -0.75,
+            0.5
+          ],
+          [
+            0.0,
+            1.0,
+            0.25,
+            0.25
+          ],
+          [
+            -1.25,
+            0.5,
+            0.75,
+            -0.5
+          ],
+          [
+            0.5,
+            -1.0,
+            -0.5,
+            0.0
+          ]
+        ],
+        "W_prime": [
+          [
+            2.25,
+            -1.0,
+            -0.5,
+            0.5
+          ],
+          [
+            0.5,
+            2.0,
+            0.0,
+            1.0
+          ],
+          [
+            -1.75,
+            0.75,
+            1.75,
+            -1.0
+          ],
+          [
+            0.5,
+            -1.75,
+            0.0,
+            1.0
+          ]
+        ],
+        "w_prime_equals_delta_w": false
+      },
+      "tolerance": {
+        "abs_tol": 1e-06,
+        "rel_tol": 0.001
+      }
+    },
+    {
+      "id": "lora_08_matrix_4x4_rslora_scaling",
+      "domain": "lora",
+      "evidence_level": "exact",
+      "description": "4x4 matrix lab r=4 alpha=4 rsLoRA s=4/sqrt(4)=2.0 (2x standard s=1.0)",
+      "input": {
+        "W0": [
+          [
+            1.0,
+            -0.5,
+            0.25,
+            0.0
+          ],
+          [
+            0.5,
+            1.0,
+            -0.25,
+            0.75
+          ],
+          [
+            -0.5,
+            0.25,
+            1.0,
+            -0.5
+          ],
+          [
+            0.0,
+            -0.75,
+            0.5,
+            1.0
+          ]
+        ],
+        "B": [
+          [
+            0.5,
+            -0.25,
+            0.25,
+            0.0
+          ],
+          [
+            0.25,
+            0.5,
+            0.0,
+            -0.25
+          ],
+          [
+            -0.5,
+            0.25,
+            0.5,
+            0.25
+          ],
+          [
+            0.0,
+            -0.5,
+            0.25,
+            0.5
+          ]
+        ],
+        "A": [
+          [
+            1.0,
+            0.0,
+            -0.5,
+            0.5
+          ],
+          [
+            -0.5,
+            1.0,
+            0.5,
+            0.0
+          ],
+          [
+            0.25,
+            -0.25,
+            1.0,
+            0.25
+          ],
+          [
+            0.0,
+            0.5,
+            -0.25,
+            1.0
+          ]
+        ],
+        "rank": 4,
+        "alpha": 4.0,
+        "rs_lora": true
+      },
+      "expected": {
+        "scaling_factor": 2.0,
+        "standard_scaling_factor": 1.0,
+        "delta_W": [
+          [
+            1.375,
+            -0.625,
+            -0.25,
+            0.625
+          ],
+          [
+            0.0,
+            0.75,
+            0.375,
+            -0.25
+          ],
+          [
+            -1.0,
+            0.5,
+            1.625,
+            0.25
+          ],
+          [
+            0.625,
+            -0.625,
+            -0.25,
+            1.125
+          ]
+        ],
+        "W_prime": [
+          [
+            2.375,
+            -1.125,
+            0.0,
+            0.625
+          ],
+          [
+            0.5,
+            1.75,
+            0.125,
+            0.5
+          ],
+          [
+            -1.5,
+            0.75,
+            2.625,
+            -0.25
+          ],
+          [
+            0.625,
+            -1.375,
+            0.25,
+            2.125
+          ]
+        ]
+      },
+      "tolerance": {
+        "abs_tol": 1e-06,
+        "rel_tol": 0.001
+      }
+    },
+    {
+      "id": "lora_09_small_ratio_true_1to1_scale",
+      "domain": "lora",
+      "evidence_level": "exact",
+      "description": "Qwen2.5-7B Q/K/V/O r=1 true 1:1 ratio (<0.01% of total params, zero x8 inflation or 2% floor)",
+      "input": {
+        "model_id": "Qwen/Qwen2.5-7B-Instruct",
+        "num_layers": 28,
+        "hidden_size": 3584,
+        "kv_dim": 512,
+        "total_model_params": 7615616512,
+        "target_modules": [
+          "q_proj",
+          "k_proj",
+          "v_proj",
+          "o_proj"
+        ],
+        "rank": 1,
+        "alpha": 2.0,
+        "rs_lora": false
+      },
+      "expected": {
+        "trainable_params": 630784,
+        "target_base_params": 822083584,
+        "adapter_bf16_bytes": 1261568,
+        "adapter_bf16_mib": 1.203125,
+        "ratio_vs_target_pct": 0.07673,
+        "ratio_vs_total_pct": 0.008283,
+        "requires_zoom_window": true
+      },
+      "tolerance": {
+        "exact_int_fields": [
+          "trainable_params",
+          "adapter_bf16_bytes"
+        ],
+        "abs_tol": 1e-06,
+        "rel_tol": 0.001
+      }
+    },
+    {
+      "id": "vram_01_qwen25_7b_gqa_kv_exact_bytes",
+      "domain": "vram",
+      "evidence_level": "exact",
+      "description": "Qwen2.5-7B inference GQA KV cache exact 234,881,024 B (0.21875 GiB) + exact GiB weight conversion",
+      "input": {
+        "params_b": 7.0,
+        "quant": "fp16",
+        "mode": "inference",
+        "num_layers": 28,
+        "batch_size": 2,
+        "seq_len": 2048,
+        "num_kv_heads": 4,
+        "head_dim": 128,
+        "kv_bytes_per_elem": 2,
+        "gamma_paged": 1.0
+      },
+      "expected": {
+        "weights_bytes": 14000000000,
+        "weights_gib": 13.038516,
+        "kv_cache_bytes": 234881024,
+        "kv_cache_gib": 0.21875,
+        "gradients_gib": 0.0,
+        "optimizer_gib": 0.0,
+        "quant_evidence_level": "exact"
+      },
+      "tolerance": {
+        "exact_int_fields": [
+          "weights_bytes",
+          "kv_cache_bytes"
+        ],
+        "abs_tol": 1e-06,
+        "rel_tol": 0.001
+      }
+    },
+    {
+      "id": "vram_02_training_lora_kv_zero_activations_positive",
+      "domain": "vram",
+      "evidence_level": "heuristic",
+      "description": "Training mode (use_cache=False) enforces KV Cache === 0 while keeping activations_gib > 0",
+      "input": {
+        "params_b": 7.0,
+        "quant": "nf4",
+        "mode": "lora",
+        "use_cache": false,
+        "lora_rank": 16,
+        "seq_len": 2048,
+        "batch_size": 2,
+        "num_layers": 28,
+        "num_kv_heads": 4,
+        "head_dim": 128
+      },
+      "expected": {
+        "bytes_per_param": 0.54,
+        "quant_evidence_level": "heuristic",
+        "weights_gib": 3.520399,
+        "kv_cache_bytes": 0,
+        "kv_cache_gib": 0.0,
+        "activations_gib_gt_zero": true,
+        "t4_status": "fits",
+        "l4_status": "fits"
+      },
+      "tolerance": {
+        "exact_int_fields": [
+          "kv_cache_bytes"
+        ],
+        "abs_tol": 1e-06,
+        "rel_tol": 0.001
+      }
+    },
+    {
+      "id": "vram_03_t4_sm75_bf16_unsupported",
+      "domain": "vram",
+      "evidence_level": "exact",
+      "description": "T4 (Turing sm_75) lacks native BF16 -> must return dedicated status unsupported (not insufficient)",
+      "input": {
+        "params_b": 7.0,
+        "quant": "bf16",
+        "mode": "lora",
+        "lora_rank": 16,
+        "seq_len": 2048,
+        "batch_size": 2
+      },
+      "expected": {
+        "requires_bf16": true,
+        "weights_gib": 13.038516,
+        "kv_cache_bytes": 0,
+        "gpu_status": {
+          "T4": "unsupported",
+          "L4": "fits",
+          "A100": "fits",
+          "G4": "fits",
+          "H100": "fits"
+        },
+        "t4_reason_code": "bf16_unsupported_sm75"
+      },
+      "tolerance": {
+        "exact_int_fields": [
+          "kv_cache_bytes"
+        ],
+        "abs_tol": 1e-06,
+        "rel_tol": 0.001
+      }
+    },
+    {
+      "id": "vram_04_g4_catalog_tflops_fp16_null",
+      "domain": "vram",
+      "evidence_level": "exact",
+      "description": "Canonical 5-GPU catalog contract: G4 tflops_fp16 is strictly null, usable VRAMs & BF16 flags match blueprint",
+      "input": {
+        "catalog_ids": [
+          "T4",
+          "L4",
+          "A100",
+          "G4",
+          "H100"
+        ]
+      },
+      "expected": {
+        "gpus": {
+          "T4": {
+            "vram_gb": 16,
+            "usable_gib": 15.0,
+            "rate_per_hour": 1.1,
+            "tflops_fp16": 65.0,
+            "supports_bf16": false,
+            "arch": "sm_75"
+          },
+          "L4": {
+            "vram_gb": 24,
+            "usable_gib": 22.5,
+            "rate_per_hour": 1.6,
+            "tflops_fp16": 121.0,
+            "supports_bf16": true,
+            "arch": "sm_89"
+          },
+          "A100": {
+            "vram_gb": 40,
+            "usable_gib": 39.0,
+            "rate_per_hour": 7.5,
+            "tflops_fp16": 312.0,
+            "supports_bf16": true,
+            "arch": "sm_80"
+          },
+          "G4": {
+            "vram_gb": 96,
+            "usable_gib": 94.5,
+            "rate_per_hour": 10.0,
+            "tflops_fp16": null,
+            "supports_bf16": true,
+            "arch": "sm_120"
+          },
+          "H100": {
+            "vram_gb": 80,
+            "usable_gib": 79.0,
+            "rate_per_hour": 12.5,
+            "tflops_fp16": 989.0,
+            "supports_bf16": true,
+            "arch": "sm_90"
+          }
+        },
+        "g4_tflops_fp16_is_null": true,
+        "g4_display_tflops": "—"
+      },
+      "tolerance": {
+        "abs_tol": 1e-06,
+        "rel_tol": 0.001
+      }
+    },
+    {
+      "id": "vram_05_full_ft_adamw_12b_and_invalid_combos",
+      "domain": "vram",
+      "evidence_level": "exact",
+      "description": "Full FT AdamW 12 B/param (FP32 master + 2x FP32 moments) & invalid quant+mode matrix rejection",
+      "input": {
+        "params_b": 7.0,
+        "quant": "bf16",
+        "mode": "full",
+        "combo_checks": [
+          {
+            "quant": "nf4",
+            "mode": "full"
+          },
+          {
+            "quant": "int8",
+            "mode": "full"
+          },
+          {
+            "quant": "q4_k_m",
+            "mode": "full"
+          },
+          {
+            "quant": "q4_k_m",
+            "mode": "lora"
+          },
+          {
+            "quant": "q4_k_m",
+            "mode": "inference"
+          },
+          {
+            "quant": "nf4",
+            "mode": "lora"
+          }
+        ]
+      },
+      "expected": {
+        "weights_gib": 13.038516,
+        "gradients_gib": 13.038516,
+        "optimizer_adamw_12b_gib": 78.231096,
+        "kv_cache_bytes": 0,
+        "combo_valid": [
+          false,
+          false,
+          false,
+          false,
+          true,
+          true
+        ]
+      },
+      "tolerance": {
+        "exact_int_fields": [
+          "kv_cache_bytes"
+        ],
+        "abs_tol": 1e-06,
+        "rel_tol": 0.001
+      }
+    },
+    {
+      "id": "vram_06_q4_k_m_inference_long_context_gqa",
+      "domain": "vram",
+      "evidence_level": "exact",
+      "description": "Q4_K_M (0.62 B/param) 7B inference at 32k context: exact GQA KV cache 1,879,048,192 B (1.75 GiB)",
+      "input": {
+        "params_b": 7.0,
+        "quant": "q4_k_m",
+        "mode": "inference",
+        "num_layers": 28,
+        "batch_size": 1,
+        "seq_len": 32768,
+        "num_kv_heads": 4,
+        "head_dim": 128,
+        "kv_bytes_per_elem": 2,
+        "gamma_paged": 1.0
+      },
+      "expected": {
+        "valid_combo": true,
+        "bytes_per_param": 0.62,
+        "weights_gib": 4.04194,
+        "kv_cache_bytes": 1879048192,
+        "kv_cache_gib": 1.75,
+        "t4_status": "fits"
+      },
+      "tolerance": {
+        "exact_int_fields": [
+          "kv_cache_bytes"
+        ],
+        "abs_tol": 1e-06,
+        "rel_tol": 0.001
+      }
+    },
+    {
+      "id": "vram_07_llama3_70b_nf4_g4_h100_fit",
+      "domain": "vram",
+      "evidence_level": "heuristic",
+      "description": "Llama-3-70B NF4 inference: 35.203993 GiB weights + 1.25 GiB GQA KV -> T4/L4 insufficient, H100/G4 fits",
+      "input": {
+        "params_b": 70.0,
+        "quant": "nf4",
+        "mode": "inference",
+        "num_layers": 80,
+        "batch_size": 1,
+        "seq_len": 4096,
+        "num_kv_heads": 8,
+        "head_dim": 128,
+        "kv_bytes_per_elem": 2,
+        "gamma_paged": 1.0
+      },
+      "expected": {
+        "weights_gib": 35.203993,
+        "kv_cache_bytes": 1342177280,
+        "kv_cache_gib": 1.25,
+        "gpu_status": {
+          "T4": "insufficient",
+          "L4": "insufficient",
+          "H100": "fits",
+          "G4": "fits"
+        }
+      },
+      "tolerance": {
+        "exact_int_fields": [
+          "kv_cache_bytes"
+        ],
+        "abs_tol": 1e-06,
+        "rel_tol": 0.001
+      }
+    },
+    {
+      "id": "vram_08_outlier_1pct_int8_collapse_vs_nf4",
+      "domain": "vram",
+      "evidence_level": "exact",
+      "description": "1,024 weights with 1% outliers (10x 64.0): uniform INT8 collapses normal weights to 5 levels [-2..2] vs block-64 NF4 protection",
+      "input": {
+        "num_weights": 1024,
+        "num_normal": 1014,
+        "normal_range": [
+          -1.0,
+          1.0
+        ],
+        "num_outliers": 10,
+        "outlier_value": 64.0,
+        "nf4_block_size": 64
+      },
+      "expected": {
+        "int8_scale": 0.503937,
+        "int8_normal_unique_levels": [
+          -2,
+          -1,
+          0,
+          1,
+          2
+        ],
+        "int8_normal_level_count": 5,
+        "int8_clean960_mse": 0.02225,
+        "nf4_block64_clean960_mse": 0.002583,
+        "nf4_beats_int8_on_clean_blocks": true,
+        "mse_reduction_ratio": 8.613757
+      },
+      "tolerance": {
+        "exact_int_fields": [
+          "int8_normal_level_count"
+        ],
+        "abs_tol": 1e-05,
+        "rel_tol": 0.001
+      }
+    },
+    {
+      "id": "vram_09_gib_vs_gb_unit_calibration",
+      "domain": "vram",
+      "evidence_level": "exact",
+      "description": "Binary GiB (2^30) vs decimal GB (10^9) calibration across FP32/FP16/INT8/NF4",
+      "input": {
+        "params_b": 7.0,
+        "quants": [
+          "fp32",
+          "fp16",
+          "int8",
+          "nf4"
+        ]
+      },
+      "expected": {
+        "fp32_gib": 26.077032,
+        "fp16_gib": 13.038516,
+        "int8_gib": 6.780028,
+        "nf4_gib": 3.520399,
+        "decimal_gb_fp16": 14.0,
+        "gib_strictly_less_than_gb": true
+      },
+      "tolerance": {
+        "abs_tol": 1e-06,
+        "rel_tol": 0.001
+      }
+    },
+    {
+      "id": "vram_10_decimal_floor_and_microcu_stop_buffer",
+      "domain": "vram",
+      "evidence_level": "exact",
+      "description": "Decimal ROUND_FLOOR fixes IEEE-754 1.2/0.4=2 drift (must be 3) + exact L4 15m Q_i + 90s G_i microCU reservation",
+      "input": {
+        "divisions": [
+          {
+            "num": "1.2",
+            "den": "0.4"
+          },
+          {
+            "num": "0.3",
+            "den": "0.1"
+          }
+        ],
+        "l4_rate_cu_hr": "1.60",
+        "duration_minutes": 15,
+        "stop_buffer_seconds": 90
+      },
+      "expected": {
+        "floor_results": [
+          3,
+          3
+        ],
+        "run_budget_q_uc": 400000,
+        "stop_buffer_g_uc": 40000,
+        "total_admission_reserve_uc": 440000,
+        "total_admission_reserve_cu": 0.44
+      },
+      "tolerance": {
+        "exact_int_fields": [
+          "run_budget_q_uc",
+          "stop_buffer_g_uc",
+          "total_admission_reserve_uc"
+        ],
+        "abs_tol": 1e-06,
+        "rel_tol": 0.001
+      }
+    },
+    {
+      "id": "diff_01_sdxl_latent_and_60_steps_no_truncation",
+      "domain": "diffusion",
+      "evidence_level": "exact",
+      "description": "SDXL 4ch 1024x1024 latent [1,4,128,128] & full 4..60 steps range without v1 28-step truncation",
+      "input": {
+        "family": "sdxl",
+        "width": 1024,
+        "height": 1024,
+        "frames": 1,
+        "steps": 60,
+        "cfg": 7.5,
+        "sampler": "ddim",
+        "eta": 0.0
+      },
+      "expected": {
+        "latent_channels": 4,
+        "latent_shape": [
+          1,
+          4,
+          128,
+          128
+        ],
+        "steps_min": 4,
+        "steps_max": 60,
+        "trajectory_point_count": 61,
+        "nfe_per_step": 2,
+        "total_nfe": 120
+      },
+      "tolerance": {
+        "exact_int_fields": [
+          "latent_channels",
+          "steps_min",
+          "steps_max",
+          "trajectory_point_count",
+          "nfe_per_step",
+          "total_nfe"
+        ],
+        "abs_tol": 1e-06,
+        "rel_tol": 0.001
+      }
+    },
+    {
+      "id": "diff_02_distilled_nfe1_preset",
+      "domain": "diffusion",
+      "evidence_level": "exact",
+      "description": "Distilled NFE=1 single-step preset (outside 4..60 slider) with cfg=1.0 and mCU sub-cent precision",
+      "input": {
+        "family": "sdxl",
+        "preset": "distilled_nfe1",
+        "steps": 1,
+        "cfg": 1.0,
+        "seconds_on_h100": 0.25,
+        "h100_rate_cu_hr": 12.5
+      },
+      "expected": {
+        "is_distilled_preset": true,
+        "nfe_per_step": 1,
+        "total_nfe": 1,
+        "cu_per_image": 0.000868,
+        "mcu_per_image": 0.868056,
+        "cu_per_100_images": 0.086806,
+        "swallowed_to_zero": false
+      },
+      "tolerance": {
+        "exact_int_fields": [
+          "nfe_per_step",
+          "total_nfe"
+        ],
+        "abs_tol": 1e-06,
+        "rel_tol": 0.001
+      }
+    },
+    {
+      "id": "diff_03_vp_snr_db_interior_points",
+      "domain": "diffusion",
+      "evidence_level": "exact",
+      "description": "VP log-SNR formula 10*log10(alpha_bar / (1 - alpha_bar)) across interior points",
+      "input": {
+        "alpha_bars": [
+          0.9999,
+          0.9,
+          0.5,
+          0.09090909090909091
+        ],
+        "clamp_db": 40.0
+      },
+      "expected": {
+        "points": [
+          {
+            "alpha_bar": 0.9999,
+            "raw_snr_db": 39.999566,
+            "clamped_snr_db": 39.999566,
+            "is_nan": false
+          },
+          {
+            "alpha_bar": 0.9,
+            "raw_snr_db": 9.542425,
+            "clamped_snr_db": 9.542425,
+            "is_nan": false
+          },
+          {
+            "alpha_bar": 0.5,
+            "raw_snr_db": 0.0,
+            "clamped_snr_db": 0.0,
+            "is_nan": false
+          },
+          {
+            "alpha_bar": 0.09090909090909091,
+            "raw_snr_db": -10.0,
+            "clamped_snr_db": -10.0,
+            "is_nan": false
+          }
+        ]
+      },
+      "tolerance": {
+        "abs_tol": 1e-05,
+        "rel_tol": 0.001
+      }
+    },
+    {
+      "id": "diff_04_vp_snr_db_endpoint_clamping",
+      "domain": "diffusion",
+      "evidence_level": "exact",
+      "description": "VP SNR endpoints alpha_bar=1.0 and alpha_bar=0.0 clamp to +-40 dB with +-∞ dB display and zero NaN",
+      "input": {
+        "alpha_bars": [
+          1.0,
+          0.999999999999,
+          1e-12,
+          0.0
+        ],
+        "clamp_db": 40.0
+      },
+      "expected": {
+        "points": [
+          {
+            "alpha_bar": 1.0,
+            "raw_snr_db": null,
+            "clamped_snr_db": 40.0,
+            "display": "+∞ dB",
+            "is_nan": false
+          },
+          {
+            "alpha_bar": 0.999999999999,
+            "clamped_snr_db": 40.0,
+            "is_nan": false
+          },
+          {
+            "alpha_bar": 1e-12,
+            "clamped_snr_db": -40.0,
+            "is_nan": false
+          },
+          {
+            "alpha_bar": 0.0,
+            "raw_snr_db": null,
+            "clamped_snr_db": -40.0,
+            "display": "-∞ dB",
+            "is_nan": false
+          }
+        ],
+        "any_nan": false
+      },
+      "tolerance": {
+        "abs_tol": 1e-05,
+        "rel_tol": 0.001
+      }
+    },
+    {
+      "id": "diff_05_ddim_eta0_deterministic_step",
+      "domain": "diffusion",
+      "evidence_level": "exact",
+      "description": "Deterministic DDIM (eta=0) exact one-step x0 prediction and x_{t-1} transition",
+      "input": {
+        "x_t": 0.8,
+        "eps_pred": 0.4,
+        "alpha_bar_t": 0.5,
+        "alpha_bar_prev": 0.75,
+        "eta": 0.0
+      },
+      "expected": {
+        "x0_pred": 0.731371,
+        "x_prev": 0.833386,
+        "stochastic_sigma": 0.0
+      },
+      "tolerance": {
+        "abs_tol": 1e-06,
+        "rel_tol": 0.001
+      }
+    },
+    {
+      "id": "diff_06_video_97frames_vram_gate_blocks_t4_l4",
+      "domain": "diffusion",
+      "evidence_level": "exact",
+      "description": "Video 97-frame workload (44.8 GiB) enforces VRAM gate BEFORE quoting: blocks T4/L4/A100, allows H100/G4",
+      "input": {
+        "family": "video",
+        "width": 1024,
+        "height": 576,
+        "frames": 97,
+        "required_vram_gib": 44.8
+      },
+      "expected": {
+        "latent_channels": 16,
+        "latent_frames": 13,
+        "latent_shape": [
+          1,
+          16,
+          13,
+          72,
+          128
+        ],
+        "vram_gate_before_quote": true,
+        "quote_allowed_by_gpu": {
+          "T4": false,
+          "L4": false,
+          "A100": false,
+          "H100": true,
+          "G4": true
+        },
+        "blocked_cu_quote_is_null": true
+      },
+      "tolerance": {
+        "exact_int_fields": [
+          "latent_channels",
+          "latent_frames"
+        ],
+        "abs_tol": 1e-06,
+        "rel_tol": 0.001
+      }
+    },
+    {
+      "id": "diff_07_flux_16ch_latent_and_vram_gate",
+      "domain": "diffusion",
+      "evidence_level": "exact",
+      "description": "FLUX 16ch 1024x1024 BF16 latent [1,16,128,128] (26.0 GiB) gates T4/L4, allows A100/H100/G4",
+      "input": {
+        "family": "flux",
+        "width": 1024,
+        "height": 1024,
+        "frames": 1,
+        "precision": "bf16",
+        "required_vram_gib": 26.0
+      },
+      "expected": {
+        "latent_channels": 16,
+        "latent_shape": [
+          1,
+          16,
+          128,
+          128
+        ],
+        "quote_allowed_by_gpu": {
+          "T4": false,
+          "L4": false,
+          "A100": true,
+          "H100": true,
+          "G4": true
+        },
+        "t4_status": "unsupported"
+      },
+      "tolerance": {
+        "exact_int_fields": [
+          "latent_channels"
+        ],
+        "abs_tol": 1e-06,
+        "rel_tol": 0.001
+      }
+    },
+    {
+      "id": "diff_08_mcu_precision_and_continuous_cfg",
+      "domain": "diffusion",
+      "evidence_level": "exact",
+      "description": "L4 16s SDXL generation yields 7.111111 mCU & 0.711111 CU/100; CFG 1.0..16.0 is continuous neutral",
+      "input": {
+        "seconds_on_l4": 16.0,
+        "l4_rate_cu_hr": 1.6,
+        "cfg_samples": [
+          1.0,
+          3.5,
+          7.5,
+          12.0,
+          16.0
+        ]
+      },
+      "expected": {
+        "cu_per_image": 0.007111,
+        "mcu_per_image": 7.111111,
+        "cu_per_100_images": 0.711111,
+        "cfg_min": 1.0,
+        "cfg_max": 16.0,
+        "nfe_multipliers": [
+          1,
+          2,
+          2,
+          2,
+          2
+        ],
+        "uses_hardcoded_quality_cliff_label": false
+      },
+      "tolerance": {
+        "abs_tol": 1e-06,
+        "rel_tol": 0.001
+      }
+    },
+    {
+      "id": "jsonl_01_heuristic_tokens_mixed_cjk_ascii",
+      "domain": "jsonl",
+      "evidence_level": "heuristic",
+      "description": "Segmented heuristic token estimator ceil(1.15*n_cjk + 1.32*n_word + 0.45*n_sym + 1.60*n_other) on mixed ZH/EN text",
+      "input": {
+        "text": "微调 Qwen2.5-7B 使用 LoRA (r=64)，显存占用约 77 MiB！"
+      },
+      "expected": {
+        "n_cjk": 9,
+        "n_word": 8,
+        "n_sym": 5,
+        "n_other": 2,
+        "raw_score": 26.36,
+        "estimated_tokens": 27,
+        "evidence_level": "heuristic"
+      },
+      "tolerance": {
+        "exact_int_fields": [
+          "n_cjk",
+          "n_word",
+          "n_sym",
+          "n_other",
+          "estimated_tokens"
+        ],
+        "abs_tol": 1e-06,
+        "rel_tol": 0.001
+      }
+    },
+    {
+      "id": "jsonl_02_fd_histogram_normal",
+      "domain": "jsonl",
+      "evidence_level": "exact",
+      "description": "Freedman-Diaconis adaptive histogram bin width 2*IQR*n^(-1/3) on 16 valid sample lengths",
+      "input": {
+        "lengths": [
+          40,
+          52,
+          60,
+          68,
+          75,
+          84,
+          92,
+          100,
+          112,
+          128,
+          140,
+          160,
+          180,
+          210,
+          240,
+          320
+        ]
+      },
+      "expected": {
+        "n": 16,
+        "q1": 73.25,
+        "q3": 165.0,
+        "iqr": 91.75,
+        "bin_width": 72.822023,
+        "bin_count": 4,
+        "fallback_used": false,
+        "has_nan": false
+      },
+      "tolerance": {
+        "exact_int_fields": [
+          "n",
+          "bin_count"
+        ],
+        "abs_tol": 1e-05,
+        "rel_tol": 0.001
+      }
+    },
+    {
+      "id": "jsonl_03_fd_histogram_iqr_zero_and_small_n_fallback",
+      "domain": "jsonl",
+      "evidence_level": "exact",
+      "description": "FD histogram degrades safely to discrete/Sturges fallback when IQR==0 or n<4 (zero NaN / div-by-zero)",
+      "input": {
+        "identical_lengths": [
+          128,
+          128,
+          128,
+          128,
+          128,
+          128,
+          128,
+          128,
+          128,
+          128
+        ],
+        "small_n_lengths": [
+          64,
+          128
+        ]
+      },
+      "expected": {
+        "identical": {
+          "iqr": 0.0,
+          "fallback_used": true,
+          "bin_count": 1,
+          "has_nan": false
+        },
+        "small_n": {
+          "n": 2,
+          "fallback_used": true,
+          "bin_count_ge_1": true,
+          "has_nan": false
+        }
+      },
+      "tolerance": {
+        "exact_int_fields": [
+          "bin_count"
+        ],
+        "abs_tol": 1e-06,
+        "rel_tol": 0.001
+      }
+    },
+    {
+      "id": "jsonl_04_error_bucket_isolation",
+      "domain": "jsonl",
+      "evidence_level": "exact",
+      "description": "Blank and malformed JSON lines route to dedicated error bucket and NEVER pollute valid histogram with len=0",
+      "input": {
+        "lines": [
+          "{\"instruction\":\"hello\",\"output\":\"world\"}",
+          "   ",
+          "{\"instruction\":\"broken\"",
+          "{\"instruction\":\"lora\",\"output\":\"adapter\"}"
+        ]
+      },
+      "expected": {
+        "total_lines": 4,
+        "valid_count": 2,
+        "blank_count": 1,
+        "malformed_count": 1,
+        "error_bucket_count": 2,
+        "valid_source_line_ids": [
+          1,
+          4
+        ],
+        "error_source_line_ids": [
+          2,
+          3
+        ],
+        "zero_length_in_valid_histogram": false
+      },
+      "tolerance": {
+        "exact_int_fields": [
+          "total_lines",
+          "valid_count",
+          "blank_count",
+          "malformed_count",
+          "error_bucket_count"
+        ]
+      }
+    },
+    {
+      "id": "jsonl_05_duplicate_keys_and_loss_mask_truncation",
+      "domain": "jsonl",
+      "evidence_level": "exact",
+      "description": "Detects duplicate top-level JSON keys, low output loss mask ratio rho_loss < 0.15, and seq_len truncation",
+      "input": {
+        "raw_duplicate_key_line": "{\"instruction\":\"test\",\"output\":\"first\",\"output\":\"second\"}",
+        "clean_line": "{\"instruction\":\"test\",\"output\":\"only\"}",
+        "prompt_text": "context context context context context context context context context context context context context context context context context context context context context context context context context context context context context context context context context context context context context context context context",
+        "output_text": "yes",
+        "seq_len": 32
+      },
+      "expected": {
+        "duplicate_line_has_duplicate_keys": true,
+        "clean_line_has_duplicate_keys": false,
+        "prompt_tokens": 53,
+        "output_tokens": 2,
+        "rho_loss": 0.036364,
+        "low_loss_mask_warning": true,
+        "truncation_warning": true
+      },
+      "tolerance": {
+        "exact_int_fields": [
+          "prompt_tokens",
+          "output_tokens"
+        ],
+        "abs_tol": 1e-06,
+        "rel_tol": 0.001
+      }
+    },
+    {
+      "id": "jsonl_06_nfkc_exact_dedup_and_short_strings",
+      "domain": "jsonl",
+      "evidence_level": "exact",
+      "description": "NFKC normalization + whitespace collapse deduplicates fullwidth/halfwidth and <5-char short strings with immutable SHA-256 snapshot",
+      "input": {
+        "lines": [
+          "{\"instruction\":\"ＬｏＲＡ  rank\",\"output\":\"ok\"}",
+          "{\"instruction\":\"LoRA rank\",\"output\":\"ok\"}",
+          "{\"instruction\":\"ok\",\"output\":\"ok\"}",
+          "{\"instruction\":\"ok\",\"output\":\"ok\"}"
+        ]
+      },
+      "expected": {
+        "unique_count": 2,
+        "duplicate_count": 2,
+        "kept_source_line_ids": [
+          1,
+          3
+        ],
+        "duplicate_source_line_ids": [
+          2,
+          4
+        ],
+        "normalized_key_line1": "lora rank\nok",
+        "snapshot_sha256": "522724e75ae4c8a01cc6cab5ab79fa5a4abdf9ac53b1ea3e1ce3590441c577d5"
+      },
+      "tolerance": {
+        "exact_int_fields": [
+          "unique_count",
+          "duplicate_count"
+        ]
+      }
+    },
+    {
+      "id": "spec_01_qlora_r32_rslora_all7_roundtrip",
+      "domain": "experiment_spec",
+      "evidence_level": "exact",
+      "description": "Full ExperimentSpec round-trip: non-default rank=32, alpha=64, rs_lora=true, all 7 modules, nf4, seq_len=4096, batch_size=4 + immutable dataset_sha256",
+      "input": {
+        "model_id": "Qwen/Qwen2.5-7B-Instruct",
+        "task_type": "lora_finetune",
+        "lora_rank": 32,
+        "lora_alpha": 64.0,
+        "rs_lora": true,
+        "target_modules": [
+          "q_proj",
+          "k_proj",
+          "v_proj",
+          "o_proj",
+          "gate_proj",
+          "up_proj",
+          "down_proj"
+        ],
+        "quant": "nf4",
+        "seq_len": 4096,
+        "batch_size": 4,
+        "dataset_id": "ds_starter_01",
+        "dataset_sha256": "edeaca6b61fd21fc2ac30d8768ac27f6ac63522492bb313cdb6849e0b150ec33"
+      },
+      "expected": {
+        "compile_allocate_calls": 0,
+        "training_config": {
+          "model_name_or_path": "Qwen/Qwen2.5-7B-Instruct",
+          "finetuning_type": "lora",
+          "lora_rank": 32,
+          "lora_alpha": 64.0,
+          "use_rslora": true,
+          "lora_target": "q_proj,k_proj,v_proj,o_proj,gate_proj,up_proj,down_proj",
+          "quantization_bit": 4,
+          "cutoff_len": 4096,
+          "per_device_train_batch_size": 4,
+          "dataset_snapshot_sha256": "edeaca6b61fd21fc2ac30d8768ac27f6ac63522492bb313cdb6849e0b150ec33"
+        },
+        "expected_trainable_params": 80740352
+      },
+      "tolerance": {
+        "exact_int_fields": [
+          "compile_allocate_calls",
+          "expected_trainable_params"
+        ]
+      }
+    },
+    {
+      "id": "spec_02_bf16_lora_t4_rejected_l4_selected",
+      "domain": "experiment_spec",
+      "evidence_level": "exact",
+      "description": "ExperimentSpec with quant=bf16 enforces require_bf16=true, marks T4 unsupported, and preserves r=64 alpha=128 in LaunchQuote",
+      "input": {
+        "model_id": "Qwen/Qwen2.5-7B-Instruct",
+        "task_type": "lora_finetune",
+        "lora_rank": 64,
+        "lora_alpha": 128.0,
+        "rs_lora": false,
+        "target_modules": [
+          "q_proj",
+          "k_proj",
+          "v_proj",
+          "o_proj"
+        ],
+        "quant": "bf16",
+        "seq_len": 2048,
+        "batch_size": 2,
+        "dataset_id": "ds_starter_01",
+        "dataset_sha256": "edeaca6b61fd21fc2ac30d8768ac27f6ac63522492bb313cdb6849e0b150ec33"
+      },
+      "expected": {
+        "compile_allocate_calls": 0,
+        "require_bf16": true,
+        "t4_status": "unsupported",
+        "recommended_gpu": "L4",
+        "training_config": {
+          "lora_rank": 64,
+          "lora_alpha": 128.0,
+          "use_rslora": false,
+          "quantization_bit": null,
+          "bf16": true,
+          "cutoff_len": 2048,
+          "per_device_train_batch_size": 2
+        }
+      },
+      "tolerance": {
+        "exact_int_fields": [
+          "compile_allocate_calls"
+        ]
+      }
+    },
+    {
+      "id": "spec_03_comfy_diffusion_spec_roundtrip",
+      "domain": "experiment_spec",
+      "evidence_level": "exact",
+      "description": "Diffusion ExperimentSpec compiles cleanly to ComfyUI preset with steps=32, cfg=6.5, 1024x1024 and 0 GPU allocations",
+      "input": {
+        "model_id": "stabilityai/sdxl-base-1.0",
+        "task_type": "comfy_batch",
+        "diffusion_steps": 32,
+        "diffusion_cfg": 6.5,
+        "width": 1024,
+        "height": 1024,
+        "frames": 1
+      },
+      "expected": {
+        "compile_allocate_calls": 0,
+        "comfy_preset": {
+          "steps": 32,
+          "cfg": 6.5,
+          "width": 1024,
+          "height": 1024,
+          "frames": 1,
+          "latent_channels": 4
+        },
+        "vram_gate_passed_on_l4": true
+      },
+      "tolerance": {
+        "exact_int_fields": [
+          "compile_allocate_calls"
+        ]
+      }
+    },
+    {
+      "id": "spec_04_invalid_quant_full_ft_rejected",
+      "domain": "experiment_spec",
+      "evidence_level": "exact",
+      "description": "ExperimentSpec with task_type=full_finetune + quant=nf4 is rejected deterministically before compile/allocate",
+      "input": {
+        "model_id": "Qwen/Qwen2.5-7B-Instruct",
+        "task_type": "full_finetune",
+        "quant": "nf4",
+        "seq_len": 2048,
+        "batch_size": 2
+      },
+      "expected": {
+        "valid": false,
+        "error_code": "invalid_quant_mode_combination",
+        "http_status": 422,
+        "compile_allocate_calls": 0
+      },
+      "tolerance": {
+        "exact_int_fields": [
+          "http_status",
+          "compile_allocate_calls"
+        ]
+      }
+    },
+    {
+      "id": "lora_10_qwen25_14b_qkvo_r32_std",
+      "domain": "lora",
+      "evidence_level": "exact",
+      "description": "Qwen2.5-14B (total_model_params=14,770,033,664) Q/K/V/O r=32 alpha=64 standard LoRA exact params & BF16 MiB",
+      "input": {
+        "model_id": "Qwen/Qwen2.5-14B-Instruct",
+        "num_layers": 48,
+        "hidden_size": 5120,
+        "kv_dim": 1024,
+        "intermediate_size": 13824,
+        "total_model_params": 14770033664,
+        "target_modules": [
+          "q_proj",
+          "k_proj",
+          "v_proj",
+          "o_proj"
+        ],
+        "rank": 32,
+        "alpha": 64.0,
+        "rs_lora": false
+      },
+      "expected": {
+        "trainable_params": 50331648,
+        "target_base_params": 3019898880,
+        "total_model_params": 14770033664,
+        "scaling_factor": 2.0,
+        "adapter_bf16_bytes": 100663296,
+        "adapter_bf16_mib": 96.0,
+        "ratio_vs_target_pct": 1.666667,
+        "ratio_vs_total_pct": 0.340769
+      },
+      "tolerance": {
+        "exact_int_fields": [
+          "trainable_params",
+          "target_base_params",
+          "total_model_params",
+          "adapter_bf16_bytes"
+        ],
+        "abs_tol": 1e-06,
+        "rel_tol": 0.001
+      }
+    },
+    {
+      "id": "lora_11_qwen25_32b_all7_r16_rslora",
+      "domain": "lora",
+      "evidence_level": "exact",
+      "description": "Qwen2.5-32B (total_model_params=32,763,876,352) all 7 modules r=16 alpha=32 rsLoRA exact params & scaling s=8.0",
+      "input": {
+        "model_id": "Qwen/Qwen2.5-32B-Instruct",
+        "num_layers": 64,
+        "hidden_size": 5120,
+        "kv_dim": 1024,
+        "intermediate_size": 27648,
+        "total_model_params": 32763876352,
+        "target_modules": [
+          "q_proj",
+          "k_proj",
+          "v_proj",
+          "o_proj",
+          "gate_proj",
+          "up_proj",
+          "down_proj"
+        ],
+        "rank": 16,
+        "alpha": 32.0,
+        "rs_lora": true
+      },
+      "expected": {
+        "trainable_params": 134217728,
+        "target_base_params": 31205621760,
+        "total_model_params": 32763876352,
+        "scaling_factor": 8.0,
+        "adapter_bf16_bytes": 268435456,
+        "adapter_bf16_mib": 256.0,
+        "ratio_vs_target_pct": 0.430108,
+        "ratio_vs_total_pct": 0.409652
+      },
+      "tolerance": {
+        "exact_int_fields": [
+          "trainable_params",
+          "target_base_params",
+          "total_model_params",
+          "adapter_bf16_bytes"
+        ],
+        "abs_tol": 1e-06,
+        "rel_tol": 0.001
+      }
+    },
+    {
+      "id": "lora_12_llama3_70b_qkvo_r64_std",
+      "domain": "lora",
+      "evidence_level": "exact",
+      "description": "Llama-3.3-70B (total_model_params=70,553,706,496) Q/K/V/O r=64 alpha=128 standard LoRA exact params & BF16 MiB",
+      "input": {
+        "model_id": "meta-llama/Llama-3.3-70B-Instruct",
+        "num_layers": 80,
+        "hidden_size": 8192,
+        "kv_dim": 1024,
+        "intermediate_size": 28672,
+        "total_model_params": 70553706496,
+        "target_modules": [
+          "q_proj",
+          "k_proj",
+          "v_proj",
+          "o_proj"
+        ],
+        "rank": 64,
+        "alpha": 128.0,
+        "rs_lora": false
+      },
+      "expected": {
+        "trainable_params": 262144000,
+        "target_base_params": 12079595520,
+        "total_model_params": 70553706496,
+        "scaling_factor": 2.0,
+        "adapter_bf16_bytes": 524288000,
+        "adapter_bf16_mib": 500.0,
+        "ratio_vs_target_pct": 2.170139,
+        "ratio_vs_total_pct": 0.371552
+      },
+      "tolerance": {
+        "exact_int_fields": [
+          "trainable_params",
+          "target_base_params",
+          "total_model_params",
+          "adapter_bf16_bytes"
+        ],
+        "abs_tol": 1e-06,
+        "rel_tol": 0.001
+      }
+    },
+    {
+      "id": "lora_13_hetero_order_independent_max_rank",
+      "domain": "lora",
+      "evidence_level": "exact",
+      "description": "Heterogeneous per-layer ranks use order-independent ref_rank=max(r)=32 regardless of layer ordering",
+      "input": {
+        "layers": [
+          {
+            "layer": 0,
+            "modules": [
+              {
+                "name": "k_proj",
+                "d_in": 3584,
+                "d_out": 512,
+                "rank": 8
+              }
+            ]
+          },
+          {
+            "layer": 1,
+            "modules": [
+              {
+                "name": "q_proj",
+                "d_in": 3584,
+                "d_out": 3584,
+                "rank": 32
+              }
+            ]
+          },
+          {
+            "layer": 2,
+            "modules": [
+              {
+                "name": "o_proj",
+                "d_in": 3584,
+                "d_out": 3584,
+                "rank": 16
+              }
+            ]
+          }
+        ],
+        "alpha": 64.0,
+        "rs_lora": false
+      },
+      "expected": {
+        "ref_rank": 32,
+        "scaling_factor": 2.0,
+        "rslora_scaling_factor": 11.313708,
+        "trainable_params": 376832,
+        "target_base_params": 27525120,
+        "adapter_bf16_bytes": 753664,
+        "adapter_bf16_mib": 0.71875,
+        "order_independent": true
+      },
+      "tolerance": {
+        "exact_int_fields": [
+          "ref_rank",
+          "trainable_params",
+          "target_base_params",
+          "adapter_bf16_bytes"
+        ],
+        "abs_tol": 1e-06,
+        "rel_tol": 0.001
+      }
+    },
+    {
+      "id": "vram_11_qwen25_7b_exact_integer_params",
+      "domain": "vram",
+      "evidence_level": "exact",
+      "description": "Qwen2.5-7B exact integer total_model_params=7,615,616,512 (never rounded 7.0B/7.62B) weight GiB across fp16/bf16/nf4",
+      "input": {
+        "model_id": "Qwen/Qwen2.5-7B-Instruct",
+        "total_model_params": 7615616512,
+        "quants": [
+          "fp16",
+          "bf16",
+          "nf4"
+        ]
+      },
+      "expected": {
+        "total_model_params": 7615616512,
+        "fp16_weights_bytes": 15231233024,
+        "fp16_weights_gib": 14.185191,
+        "bf16_weights_gib": 14.185191,
+        "nf4_weights_gib": 3.830002
+      },
+      "tolerance": {
+        "exact_int_fields": [
+          "total_model_params",
+          "fp16_weights_bytes"
+        ],
+        "abs_tol": 1e-05,
+        "rel_tol": 0.001
+      }
+    },
+    {
+      "id": "vram_12_full_ft_fp32_vs_mixed_precision_optimizer",
+      "domain": "vram",
+      "evidence_level": "exact",
+      "description": "Full FT native FP32 (weights=4B, grads=4B, AdamW moments=8B; no duplicate master) vs BF16 mixed-precision (weights=2B, grads=2B, master+moments=12B)",
+      "input": {
+        "total_model_params": 7615616512,
+        "params_b": 7.615616512,
+        "mode": "full"
+      },
+      "expected": {
+        "fp32": {
+          "weights_gib": 28.370382,
+          "gradients_gib": 28.370382,
+          "optimizer_gib": 56.740765,
+          "total_model_state_bytes_per_param": 16
+        },
+        "bf16_mixed": {
+          "weights_gib": 14.185191,
+          "gradients_gib": 14.185191,
+          "optimizer_gib": 85.111147,
+          "total_model_state_bytes_per_param": 16
+        }
+      },
+      "tolerance": {
+        "exact_int_fields": [
+          "total_model_state_bytes_per_param"
+        ],
+        "abs_tol": 0.0001,
+        "rel_tol": 0.001
+      }
+    },
+    {
+      "id": "vram_13_14b_32b_70b_nf4_lora_5gpu_parity",
+      "domain": "vram",
+      "evidence_level": "heuristic",
+      "description": "5-GPU (T4/L4/A100/G4/H100) VRAM compatibility parity for 14B, 32B, and 70B NF4 LoRA (r=16, seq=2048, bs=2)",
+      "input": {
+        "models": [
+          {
+            "model_id": "Qwen/Qwen2.5-14B-Instruct",
+            "total_model_params": 14770033664,
+            "params_b": 14.770033664
+          },
+          {
+            "model_id": "Qwen/Qwen2.5-32B-Instruct",
+            "total_model_params": 32763876352,
+            "params_b": 32.763876352
+          },
+          {
+            "model_id": "meta-llama/Llama-3.3-70B-Instruct",
+            "total_model_params": 70553706496,
+            "params_b": 70.553706496
+          }
+        ],
+        "quant": "nf4",
+        "mode": "lora",
+        "lora_rank": 16,
+        "seq_len": 2048,
+        "batch_size": 2
+      },
+      "expected": {
+        "Qwen/Qwen2.5-14B-Instruct": {
+          "weights_gib": 7.42806,
+          "gpu_status": {
+            "T4": "fits",
+            "L4": "fits",
+            "A100": "fits",
+            "G4": "fits",
+            "H100": "fits"
+          }
+        },
+        "Qwen/Qwen2.5-32B-Instruct": {
+          "weights_gib": 16.477418,
+          "gpu_status": {
+            "T4": "insufficient",
+            "L4": "tight",
+            "A100": "fits",
+            "G4": "fits",
+            "H100": "fits"
+          }
+        },
+        "meta-llama/Llama-3.3-70B-Instruct": {
+          "weights_gib": 35.48246,
+          "gpu_status": {
+            "T4": "insufficient",
+            "L4": "insufficient",
+            "A100": "insufficient",
+            "G4": "fits",
+            "H100": "fits"
+          }
+        }
+      },
+      "tolerance": {
+        "abs_tol": 0.0001,
+        "rel_tol": 0.001
+      }
+    },
+    {
+      "id": "vram_14_quote_t4_5m_microcu_exact",
+      "domain": "vram",
+      "evidence_level": "exact",
+      "description": "T4 (1.10 CU/hr) 5-minute quote integer uCU exact parity: Q=91,667 uCU (ROUND_HALF_UP) + G=27,500 uCU (90s CEIL) = 119,167 uCU",
+      "input": {
+        "accelerator": "T4",
+        "rate_per_hour": "1.10",
+        "duration_minutes": 5,
+        "stop_buffer_seconds": 90
+      },
+      "expected": {
+        "run_budget_q_uc": 91667,
+        "stop_buffer_g_uc": 27500,
+        "total_reserved_uc": 119167
+      },
+      "tolerance": {
+        "exact_int_fields": [
+          "run_budget_q_uc",
+          "stop_buffer_g_uc",
+          "total_reserved_uc"
+        ]
+      }
+    },
+    {
+      "id": "vram_15_quote_5gpu_5m_15m_30m_60m_120m_matrix",
+      "domain": "vram",
+      "evidence_level": "exact",
+      "description": "End-to-end integer uCU quote matrix across all 5 GPUs (T4/L4/A100/G4/H100) for 5m/15m/30m/60m/120m with 90s buffer",
+      "input": {
+        "gpus": {
+          "T4": "1.10",
+          "L4": "1.60",
+          "A100": "7.50",
+          "G4": "10.00",
+          "H100": "12.50"
+        },
+        "durations_minutes": [
+          5,
+          15,
+          30,
+          60,
+          120
+        ],
+        "stop_buffer_seconds": 90
+      },
+      "expected": {
+        "matrix": {
+          "T4": {
+            "5": {
+              "run_budget_q_uc": 91667,
+              "stop_buffer_g_uc": 27500,
+              "total_reserved_uc": 119167
+            },
+            "15": {
+              "run_budget_q_uc": 275000,
+              "stop_buffer_g_uc": 27500,
+              "total_reserved_uc": 302500
+            },
+            "30": {
+              "run_budget_q_uc": 550000,
+              "stop_buffer_g_uc": 27500,
+              "total_reserved_uc": 577500
+            },
+            "60": {
+              "run_budget_q_uc": 1100000,
+              "stop_buffer_g_uc": 27500,
+              "total_reserved_uc": 1127500
+            },
+            "120": {
+              "run_budget_q_uc": 2200000,
+              "stop_buffer_g_uc": 27500,
+              "total_reserved_uc": 2227500
+            }
+          },
+          "L4": {
+            "5": {
+              "run_budget_q_uc": 133333,
+              "stop_buffer_g_uc": 40000,
+              "total_reserved_uc": 173333
+            },
+            "15": {
+              "run_budget_q_uc": 400000,
+              "stop_buffer_g_uc": 40000,
+              "total_reserved_uc": 440000
+            },
+            "30": {
+              "run_budget_q_uc": 800000,
+              "stop_buffer_g_uc": 40000,
+              "total_reserved_uc": 840000
+            },
+            "60": {
+              "run_budget_q_uc": 1600000,
+              "stop_buffer_g_uc": 40000,
+              "total_reserved_uc": 1640000
+            },
+            "120": {
+              "run_budget_q_uc": 3200000,
+              "stop_buffer_g_uc": 40000,
+              "total_reserved_uc": 3240000
+            }
+          },
+          "A100": {
+            "5": {
+              "run_budget_q_uc": 625000,
+              "stop_buffer_g_uc": 187500,
+              "total_reserved_uc": 812500
+            },
+            "15": {
+              "run_budget_q_uc": 1875000,
+              "stop_buffer_g_uc": 187500,
+              "total_reserved_uc": 2062500
+            },
+            "30": {
+              "run_budget_q_uc": 3750000,
+              "stop_buffer_g_uc": 187500,
+              "total_reserved_uc": 3937500
+            },
+            "60": {
+              "run_budget_q_uc": 7500000,
+              "stop_buffer_g_uc": 187500,
+              "total_reserved_uc": 7687500
+            },
+            "120": {
+              "run_budget_q_uc": 15000000,
+              "stop_buffer_g_uc": 187500,
+              "total_reserved_uc": 15187500
+            }
+          },
+          "G4": {
+            "5": {
+              "run_budget_q_uc": 833333,
+              "stop_buffer_g_uc": 250000,
+              "total_reserved_uc": 1083333
+            },
+            "15": {
+              "run_budget_q_uc": 2500000,
+              "stop_buffer_g_uc": 250000,
+              "total_reserved_uc": 2750000
+            },
+            "30": {
+              "run_budget_q_uc": 5000000,
+              "stop_buffer_g_uc": 250000,
+              "total_reserved_uc": 5250000
+            },
+            "60": {
+              "run_budget_q_uc": 10000000,
+              "stop_buffer_g_uc": 250000,
+              "total_reserved_uc": 10250000
+            },
+            "120": {
+              "run_budget_q_uc": 20000000,
+              "stop_buffer_g_uc": 250000,
+              "total_reserved_uc": 20250000
+            }
+          },
+          "H100": {
+            "5": {
+              "run_budget_q_uc": 1041667,
+              "stop_buffer_g_uc": 312500,
+              "total_reserved_uc": 1354167
+            },
+            "15": {
+              "run_budget_q_uc": 3125000,
+              "stop_buffer_g_uc": 312500,
+              "total_reserved_uc": 3437500
+            },
+            "30": {
+              "run_budget_q_uc": 6250000,
+              "stop_buffer_g_uc": 312500,
+              "total_reserved_uc": 6562500
+            },
+            "60": {
+              "run_budget_q_uc": 12500000,
+              "stop_buffer_g_uc": 312500,
+              "total_reserved_uc": 12812500
+            },
+            "120": {
+              "run_budget_q_uc": 25000000,
+              "stop_buffer_g_uc": 312500,
+              "total_reserved_uc": 25312500
+            }
+          }
+        }
+      },
+      "tolerance": {
+        "exact_int_fields": [
+          "run_budget_q_uc",
+          "stop_buffer_g_uc",
+          "total_reserved_uc"
+        ]
+      }
+    },
+    {
+      "id": "vram_16_quote_non_default_stop_buffer",
+      "domain": "vram",
+      "evidence_level": "exact",
+      "description": "Non-default stop_buffer_seconds (0s, 45s, 100s, 120s, 180s) exact CEILING uCU parity across T4/L4/H100",
+      "input": {
+        "scenarios": [
+          {
+            "key": "T4_30m_buf0",
+            "accelerator": "T4",
+            "rate_per_hour": "1.10",
+            "duration_minutes": 30,
+            "stop_buffer_seconds": 0
+          },
+          {
+            "key": "T4_30m_buf45",
+            "accelerator": "T4",
+            "rate_per_hour": "1.10",
+            "duration_minutes": 30,
+            "stop_buffer_seconds": 45
+          },
+          {
+            "key": "T4_60m_buf120",
+            "accelerator": "T4",
+            "rate_per_hour": "1.10",
+            "duration_minutes": 60,
+            "stop_buffer_seconds": 120
+          },
+          {
+            "key": "H100_30m_buf180",
+            "accelerator": "H100",
+            "rate_per_hour": "12.50",
+            "duration_minutes": 30,
+            "stop_buffer_seconds": 180
+          },
+          {
+            "key": "L4_15m_buf100",
+            "accelerator": "L4",
+            "rate_per_hour": "1.60",
+            "duration_minutes": 15,
+            "stop_buffer_seconds": 100
+          }
+        ]
+      },
+      "expected": {
+        "T4_30m_buf0": {
+          "run_budget_q_uc": 550000,
+          "stop_buffer_g_uc": 0,
+          "total_reserved_uc": 550000
+        },
+        "T4_30m_buf45": {
+          "run_budget_q_uc": 550000,
+          "stop_buffer_g_uc": 13750,
+          "total_reserved_uc": 563750
+        },
+        "T4_60m_buf120": {
+          "run_budget_q_uc": 1100000,
+          "stop_buffer_g_uc": 36667,
+          "total_reserved_uc": 1136667
+        },
+        "H100_30m_buf180": {
+          "run_budget_q_uc": 6250000,
+          "stop_buffer_g_uc": 625000,
+          "total_reserved_uc": 6875000
+        },
+        "L4_15m_buf100": {
+          "run_budget_q_uc": 400000,
+          "stop_buffer_g_uc": 44445,
+          "total_reserved_uc": 444445
+        }
+      },
+      "tolerance": {
+        "exact_int_fields": [
+          "run_budget_q_uc",
+          "stop_buffer_g_uc",
+          "total_reserved_uc"
+        ]
+      }
+    },
+    {
+      "id": "vram_17_quote_boundary_durations_and_multistart_floor",
+      "domain": "vram",
+      "evidence_level": "exact",
+      "description": "Boundary durations (1m T4, 240m H100) + continuous single-run vs discrete multi-start ROUND_FLOOR with separate stop buffer",
+      "input": {
+        "t4_1m": {
+          "accelerator": "T4",
+          "rate_per_hour": "1.10",
+          "duration_minutes": 1,
+          "stop_buffer_seconds": 90
+        },
+        "h100_240m": {
+          "accelerator": "H100",
+          "rate_per_hour": "12.50",
+          "duration_minutes": 240,
+          "stop_buffer_seconds": 90
+        },
+        "balance_cu": "2.00",
+        "l4_rate_cu_hr": "1.60",
+        "discrete_duration_minutes": 15,
+        "stop_buffer_seconds": 90
+      },
+      "expected": {
+        "t4_1m": {
+          "run_budget_q_uc": 18333,
+          "stop_buffer_g_uc": 27500,
+          "total_reserved_uc": 45833
+        },
+        "h100_240m": {
+          "run_budget_q_uc": 50000000,
+          "stop_buffer_g_uc": 312500,
+          "total_reserved_uc": 50312500
+        },
+        "continuous_net_run_uc": 1960000,
+        "continuous_floor_minutes": 73,
+        "discrete_15m_starts_floor": 4
+      },
+      "tolerance": {
+        "exact_int_fields": [
+          "run_budget_q_uc",
+          "stop_buffer_g_uc",
+          "total_reserved_uc",
+          "continuous_net_run_uc",
+          "continuous_floor_minutes",
+          "discrete_15m_starts_floor"
+        ]
+      }
+    },
+    {
+      "id": "vram_18_exact_trainable_params_passthrough_lora_vram",
+      "domain": "vram",
+      "evidence_level": "exact",
+      "description": "Exact LoRA trainable_params (40,370,176 for Qwen2.5-7B QKVO r=64) drives exact FP32 grad (4B) & AdamW moments (8B) bytes",
+      "input": {
+        "model_id": "Qwen/Qwen2.5-7B-Instruct",
+        "total_model_params": 7615616512,
+        "trainable_params": 40370176,
+        "quant": "nf4",
+        "mode": "lora",
+        "lora_rank": 64
+      },
+      "expected": {
+        "trainable_params": 40370176,
+        "grad_fp32_bytes": 161480704,
+        "grad_fp32_gib": 0.150391,
+        "adamw_moments_bytes": 322961408,
+        "adamw_moments_gib": 0.300781
+      },
+      "tolerance": {
+        "exact_int_fields": [
+          "trainable_params",
+          "grad_fp32_bytes",
+          "adamw_moments_bytes"
+        ],
+        "abs_tol": 1e-06,
+        "rel_tol": 0.001
+      }
+    },
+    {
+      "id": "vram_19_fp8_bf16_tristate_5gpu_compat",
+      "domain": "vram",
+      "evidence_level": "exact",
+      "description": "Tri-state hardware capability gate across 5 GPUs: T4 (sm_75) unsupported for BF16/FP8; A100 (sm_80) BF16 yes / FP8 no; L4/G4/H100 both yes",
+      "input": {
+        "catalog_ids": [
+          "T4",
+          "L4",
+          "A100",
+          "G4",
+          "H100"
+        ]
+      },
+      "expected": {
+        "supports_bf16": {
+          "T4": false,
+          "L4": true,
+          "A100": true,
+          "G4": true,
+          "H100": true
+        },
+        "supports_fp8": {
+          "T4": false,
+          "L4": true,
+          "A100": false,
+          "G4": true,
+          "H100": true
+        }
+      },
+      "tolerance": {
+        "abs_tol": 1e-06
+      }
+    },
+    {
+      "id": "vram_20_fallback_chain_3state_semantics",
+      "domain": "vram",
+      "evidence_level": "exact",
+      "description": "fallback_chain 3-state semantics: null -> server default, [] -> explicit empty (no fallback), list -> validated candidates; auto_fallback=false disables all substitution",
+      "input": {
+        "requested_accelerator": "A100",
+        "server_default_chain": [
+          "G4",
+          "A100",
+          "L4",
+          "T4"
+        ],
+        "cases": [
+          {
+            "key": "null_default_mode_a",
+            "auto_fallback": true,
+            "fallback_chain": null,
+            "allow_higher": false
+          },
+          {
+            "key": "empty_list_no_fallback",
+            "auto_fallback": true,
+            "fallback_chain": [],
+            "allow_higher": false
+          },
+          {
+            "key": "explicit_list_mode_a",
+            "auto_fallback": true,
+            "fallback_chain": [
+              "H100",
+              "L4",
+              "T4"
+            ],
+            "allow_higher": false
+          },
+          {
+            "key": "auto_fallback_false",
+            "auto_fallback": false,
+            "fallback_chain": [
+              "L4",
+              "T4"
+            ],
+            "allow_higher": false
+          },
+          {
+            "key": "mode_b_with_cap",
+            "auto_fallback": true,
+            "fallback_chain": [
+              "H100",
+              "G4",
+              "L4"
+            ],
+            "allow_higher": true,
+            "max_rate_per_hour": 10.0
+          }
+        ]
+      },
+      "expected": {
+        "null_default_mode_a": [
+          "A100",
+          "L4",
+          "T4"
+        ],
+        "empty_list_no_fallback": [
+          "A100"
+        ],
+        "explicit_list_mode_a": [
+          "A100",
+          "L4",
+          "T4"
+        ],
+        "auto_fallback_false": [
+          "A100"
+        ],
+        "mode_b_with_cap": [
+          "A100",
+          "G4",
+          "L4"
+        ]
+      },
+      "tolerance": {}
+    },
+    {
+      "id": "diff_09_wan21_video_temporal_ratio4_17_49_97",
+      "domain": "diffusion",
+      "evidence_level": "exact",
+      "description": "Wan2.1 3D VAE temporal compression ratio 4: ceil((F-1)/4)+1 maps 17->5, 49->13, 97->25 latent frames",
+      "input": {
+        "family": "wan21",
+        "temporal_ratio": 4,
+        "frame_counts": [
+          17,
+          49,
+          97
+        ],
+        "width": 1024,
+        "height": 576
+      },
+      "expected": {
+        "temporal_ratio": 4,
+        "latent_frames_by_input": {
+          "17": 5,
+          "49": 13,
+          "97": 25
+        },
+        "latent_shapes": {
+          "17": [
+            1,
+            16,
+            5,
+            72,
+            128
+          ],
+          "49": [
+            1,
+            16,
+            13,
+            72,
+            128
+          ],
+          "97": [
+            1,
+            16,
+            25,
+            72,
+            128
+          ]
+        }
+      },
+      "tolerance": {
+        "exact_int_fields": [
+          "temporal_ratio"
+        ]
+      }
+    },
+    {
+      "id": "diff_10_distilled_nfe_cfg_validation",
+      "domain": "diffusion",
+      "evidence_level": "exact",
+      "description": "Distilled diffusion preset validation: NFE=1 requires cfg=1.0 (nfe_per_step=1); cfg>1.0 doubles NFE (nfe_per_step=2)",
+      "input": {
+        "checks": [
+          {
+            "preset": "distilled_nfe1",
+            "steps": 1,
+            "cfg": 1.0
+          },
+          {
+            "preset": "distilled_nfe4",
+            "steps": 4,
+            "cfg": 1.0
+          },
+          {
+            "preset": "standard_sdxl",
+            "steps": 20,
+            "cfg": 7.0
+          },
+          {
+            "preset": "distilled_cfg_gt_1",
+            "steps": 1,
+            "cfg": 3.5
+          }
+        ]
+      },
+      "expected": {
+        "nfe_per_step": [
+          1,
+          1,
+          2,
+          2
+        ],
+        "total_nfe": [
+          1,
+          4,
+          40,
+          2
+        ],
+        "distilled_cfg_valid": [
+          true,
+          true,
+          true,
+          false
+        ]
+      },
+      "tolerance": {}
+    },
+    {
+      "id": "diff_11_5gpu_diffusion_vram_gate_parity",
+      "domain": "diffusion",
+      "evidence_level": "exact",
+      "description": "5-GPU VRAM gate parity across SDXL 1024x1024 (11.8 GiB), FLUX 1024x1024 BF16 (26.0 GiB), and Video 49f 1024x576 (29.6 GiB)",
+      "input": {
+        "sdxl": {
+          "family": "sdxl",
+          "width": 1024,
+          "height": 1024,
+          "frames": 1,
+          "cfg": 7.0
+        },
+        "flux": {
+          "family": "flux",
+          "width": 1024,
+          "height": 1024,
+          "frames": 1,
+          "cfg": 3.5
+        },
+        "video49": {
+          "family": "video",
+          "width": 1024,
+          "height": 576,
+          "frames": 49,
+          "cfg": 5.0
+        }
+      },
+      "expected": {
+        "sdxl_vram_gib": 11.8,
+        "sdxl_allowed": {
+          "T4": true,
+          "L4": true,
+          "A100": true,
+          "G4": true,
+          "H100": true
+        },
+        "flux_vram_gib": 26.0,
+        "flux_allowed": {
+          "T4": false,
+          "L4": false,
+          "A100": true,
+          "G4": true,
+          "H100": true
+        },
+        "video49_vram_gib": 29.6,
+        "video49_allowed": {
+          "T4": false,
+          "L4": false,
+          "A100": true,
+          "G4": true,
+          "H100": true
+        }
+      },
+      "tolerance": {
+        "abs_tol": 0.0001
+      }
+    },
+    {
+      "id": "jsonl_07_exact_vs_normalized_dup_and_sharegpt_model_role",
+      "domain": "jsonl",
+      "evidence_level": "exact",
+      "description": "ShareGPT recognizes model role as assistant output and distinguishes exact_duplicate (line 2) vs normalized_duplicate (line 3)",
+      "input": {
+        "format": "sharegpt",
+        "lines": [
+          "{\"conversations\":[{\"from\":\"human\",\"value\":\"Explain LoRA\"},{\"from\":\"model\",\"value\":\"Low-Rank Adaptation\"}]}",
+          "{\"conversations\":[{\"from\":\"human\",\"value\":\"Explain LoRA\"},{\"from\":\"model\",\"value\":\"Low-Rank Adaptation\"}]}",
+          "{\"conversations\":[{\"from\":\"human\",\"value\":\"EXPLAIN  ＬｏＲＡ\"},{\"from\":\"model\",\"value\":\"Low-Rank Adaptation\"}]}"
+        ],
+        "trailing_newline": true
+      },
+      "expected": {
+        "total_lines": 3,
+        "valid_count": 3,
+        "blank_count": 0,
+        "unique_count": 1,
+        "exact_duplicate_count": 1,
+        "normalized_duplicate_count": 1,
+        "kept_source_line_ids": [
+          1
+        ],
+        "exact_duplicate_line_ids": [
+          2
+        ],
+        "normalized_duplicate_line_ids": [
+          3
+        ]
+      },
+      "tolerance": {
+        "exact_int_fields": [
+          "total_lines",
+          "valid_count",
+          "blank_count",
+          "unique_count",
+          "exact_duplicate_count",
+          "normalized_duplicate_count"
+        ]
+      }
+    },
+    {
+      "id": "spec_05_compile_roundtrip_14b_32b_70b_presets",
+      "domain": "experiment_spec",
+      "evidence_level": "exact",
+      "description": "compile_experiment_spec round-trip for 14B/32B/70B NF4 LoRA presets preserves exact total_model_params, trainable_params, and 0 CU allocations",
+      "input": {
+        "specs": [
+          {
+            "model_id": "Qwen/Qwen2.5-14B-Instruct",
+            "task_type": "lora_finetune",
+            "quant": "nf4",
+            "lora_rank": 16,
+            "lora_alpha": 32.0,
+            "target_modules": [
+              "q_proj",
+              "k_proj",
+              "v_proj",
+              "o_proj"
+            ]
+          },
+          {
+            "model_id": "Qwen/Qwen2.5-32B-Instruct",
+            "task_type": "lora_finetune",
+            "quant": "nf4",
+            "lora_rank": 16,
+            "lora_alpha": 32.0,
+            "target_modules": [
+              "q_proj",
+              "k_proj",
+              "v_proj",
+              "o_proj"
+            ]
+          },
+          {
+            "model_id": "meta-llama/Llama-3.3-70B-Instruct",
+            "task_type": "lora_finetune",
+            "quant": "nf4",
+            "lora_rank": 16,
+            "lora_alpha": 32.0,
+            "target_modules": [
+              "q_proj",
+              "k_proj",
+              "v_proj",
+              "o_proj"
+            ]
+          }
+        ]
+      },
+      "expected": {
+        "compile_allocate_calls": 0,
+        "Qwen/Qwen2.5-14B-Instruct": {
+          "total_model_params": 14770033664,
+          "trainable_params": 25165824,
+          "queue_eligible": true
+        },
+        "Qwen/Qwen2.5-32B-Instruct": {
+          "total_model_params": 32763876352,
+          "trainable_params": 33554432,
+          "queue_eligible": true
+        },
+        "meta-llama/Llama-3.3-70B-Instruct": {
+          "total_model_params": 70553706496,
+          "trainable_params": 65536000,
+          "queue_eligible": true,
+          "recommended_in": [
+            "G4",
+            "H100"
+          ]
+        }
+      },
+      "tolerance": {
+        "exact_int_fields": [
+          "compile_allocate_calls",
+          "total_model_params",
+          "trainable_params"
+        ]
+      }
+    },
+    {
+      "id": "spec_06_compile_sim_only_task_queue_ineligible",
+      "domain": "experiment_spec",
+      "evidence_level": "exact",
+      "description": "compile_experiment_spec for inference/notebook preserves task_type (never coerced to lora_finetune), enables use_cache for inference, and marks queue_eligible=false",
+      "input": {
+        "model_id": "Qwen/Qwen2.5-7B-Instruct",
+        "task_type": "inference",
+        "quant": "nf4",
+        "seq_len": 2048,
+        "batch_size": 1
+      },
+      "expected": {
+        "compile_allocate_calls": 0,
+        "task_type": "inference",
+        "use_cache": true,
+        "kv_cache_bytes_gt_zero": true,
+        "queue_eligible": false,
+        "blocking_reason_not_null": true
+      },
+      "tolerance": {
+        "exact_int_fields": [
+          "compile_allocate_calls"
+        ]
+      }
+    },
+    {
+      "id": "spec_07_compile_lora_rank_boundary_1_to_512",
+      "domain": "experiment_spec",
+      "evidence_level": "exact",
+      "description": "compile_experiment_spec accepts LoRA rank boundary 1..512, enforces use_cache=false (kv_cache_bytes=0), and computes exact trainable_params",
+      "input": {
+        "min_rank": {
+          "model_id": "Qwen/Qwen2.5-7B-Instruct",
+          "task_type": "lora_finetune",
+          "quant": "nf4",
+          "lora_rank": 1,
+          "lora_alpha": 2.0,
+          "target_modules": [
+            "q_proj",
+            "k_proj",
+            "v_proj",
+            "o_proj"
+          ]
+        },
+        "max_rank": {
+          "model_id": "Qwen/Qwen2.5-7B-Instruct",
+          "task_type": "lora_finetune",
+          "quant": "nf4",
+          "lora_rank": 512,
+          "lora_alpha": 1024.0,
+          "target_modules": [
+            "q_proj",
+            "k_proj",
+            "v_proj",
+            "o_proj"
+          ]
+        }
+      },
+      "expected": {
+        "compile_allocate_calls": 0,
+        "min_rank_trainable_params": 630784,
+        "max_rank_trainable_params": 322961408,
+        "kv_cache_bytes": 0
+      },
+      "tolerance": {
+        "exact_int_fields": [
+          "compile_allocate_calls",
+          "min_rank_trainable_params",
+          "max_rank_trainable_params",
+          "kv_cache_bytes"
+        ]
+      }
+    }
+  ]
+}

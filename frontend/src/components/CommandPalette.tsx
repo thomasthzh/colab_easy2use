@@ -1,4 +1,5 @@
 import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Activity,
   BarChart3,
@@ -7,14 +8,15 @@ import {
   Languages,
   ListOrdered,
   OctagonAlert,
-  Rocket,
+  RefreshCw,
   Search,
+  Shield,
   SunMoon,
   Terminal,
+  Wrench,
   X,
 } from 'lucide-react';
-import type { TranslationDict } from '../i18n';
-import type { AcceleratorId, RoutePath } from '../types';
+import type { AcceleratorId, Lang, RoutePath } from '../types';
 import {
   isTopmostModalLayer,
   pushModalLayer,
@@ -22,11 +24,12 @@ import {
   trapTabWithin,
 } from './modalStack';
 
-export interface CommandAction {
+interface CommandAction {
   id: string;
   group: string;
   label: string;
   keywords: string;
+  zeroCu: boolean;
   danger?: boolean;
   icon: React.ReactNode;
   onSelect: () => void;
@@ -35,33 +38,41 @@ export interface CommandAction {
 interface CommandPaletteProps {
   open: boolean;
   onClose: () => void;
-  t: TranslationDict;
+  lang: Lang;
   canAllocateGpu: boolean;
+  isAdmin: boolean;
+  canStopAll?: boolean;
+  allowedAccelerators?: string[];
   onNavigate: (path: RoutePath) => void;
   onOpenStartGpu: (gpu: AcceleratorId) => void;
   onOpenEmergencyStop: () => void;
   onRefreshState: () => void;
-  onRunNvidiaSmi: () => void;
   onToggleTheme: () => void;
   onToggleLang: () => void;
   onToggleTerminal: () => void;
-  onDeployToolQuick: (recipeId: string) => void;
 }
 
+/**
+ * Raycast-density Command Palette (z-palette: 60 > z-modal: 50 > z-toast: 45).
+ * 0-CU IRON LAW:
+ * - Default & search Enter NEVER allocates or starts a GPU directly!
+ * - GPU entries only open the Cost Preview Confirmation Modal (still 0 CU until explicit confirm).
+ */
 export const CommandPalette: React.FC<CommandPaletteProps> = ({
   open,
   onClose,
-  t,
+  lang,
   canAllocateGpu,
+  isAdmin,
+  canStopAll = false,
+  allowedAccelerators,
   onNavigate,
   onOpenStartGpu,
   onOpenEmergencyStop,
   onRefreshState,
-  onRunNvidiaSmi,
   onToggleTheme,
   onToggleLang,
   onToggleTerminal,
-  onDeployToolQuick,
 }) => {
   const layerId = useId();
   const [query, setQuery] = useState('');
@@ -70,161 +81,157 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   const inputRef = useRef<HTMLInputElement | null>(null);
   const optionRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const previousFocusRef = useRef<HTMLElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  const isZh = lang === 'zh';
 
   const actions = useMemo<CommandAction[]>(() => {
-    const base: CommandAction[] = [
+    const navGroup = isZh ? '视图导航 (0 CU)' : 'Navigation (0 CU)';
+    const prefGroup = isZh ? '界面与工具 (0 CU)' : 'Interface & Diagnostics (0 CU)';
+    const gpuGroup = isZh ? '算力预览与急停' : 'Compute Preview & Safety';
+
+    const list: CommandAction[] = [
       {
         id: 'nav-cockpit',
-        group: t.cmdGroupNav,
-        label: t.navCockpit,
-        keywords: 'cockpit gpu home overview 驾驶舱 首页 算力',
-        icon: <Cpu className="w-4 h-4 text-accent-cyan" />,
+        group: navGroup,
+        label: isZh ? '前往算力驾驶舱' : 'Go to Cockpit',
+        keywords: 'cockpit home overview gpu 驾驶舱 首页',
+        zeroCu: true,
+        icon: <Cpu className="w-4 h-4 text-lab-secondary" />,
         onSelect: () => onNavigate('/'),
       },
       {
+        id: 'nav-learn',
+        group: navGroup,
+        label: isZh ? '前往 0-CU 学院 (4 实验室)' : 'Go to 0-CU Learning Studio',
+        keywords: 'learn lora vram diffusion dataset 学院 实验室 学习',
+        zeroCu: true,
+        icon: <GraduationCap className="w-4 h-4 text-sig-sim" />,
+        onSelect: () => onNavigate('/learn'),
+      },
+      {
         id: 'nav-tools',
-        group: t.cmdGroupNav,
-        label: t.navTools,
-        keywords: 'tools launchpad recipes llama comfyui webui marimo 工具 发射台',
-        icon: <Rocket className="w-4 h-4 text-accent-cyan" />,
+        group: navGroup,
+        label: isZh ? '前往工具工作区' : 'Go to Workspace Tools',
+        keywords: 'tools llama comfyui marimo webui 工具',
+        zeroCu: true,
+        icon: <Wrench className="w-4 h-4 text-lab-secondary" />,
         onSelect: () => onNavigate('/tools'),
       },
       {
         id: 'nav-queue',
-        group: t.cmdGroupNav,
-        label: t.navQueue,
-        keywords: 'queue batch jobs overnight scheduler 队列 批处理 夜训',
-        icon: <ListOrdered className="w-4 h-4 text-accent-cyan" />,
+        group: navGroup,
+        label: isZh ? '前往批处理队列' : 'Go to Batch Queue',
+        keywords: 'queue batch jobs scheduler 队列 批处理',
+        zeroCu: true,
+        icon: <ListOrdered className="w-4 h-4 text-lab-secondary" />,
         onSelect: () => onNavigate('/queue'),
       },
       {
-        id: 'nav-learn',
-        group: t.cmdGroupNav,
-        label: t.navLearn,
-        keywords: 'learn lora vram quantization diffusion dataset jsonl 0cu 学习 数据集 显存',
-        icon: <GraduationCap className="w-4 h-4 text-accent-emerald" />,
-        onSelect: () => onNavigate('/learn'),
-      },
-      {
         id: 'nav-analytics',
-        group: t.cmdGroupNav,
-        label: t.navAnalytics,
-        keywords: 'analytics ledger csv json export settings budget cap 账本 设置 导出',
-        icon: <BarChart3 className="w-4 h-4 text-accent-cyan" />,
+        group: navGroup,
+        label: isZh ? '前往账本与设置' : 'Go to Ledger & Settings',
+        keywords: 'analytics ledger settings quota 账本 设置 配额',
+        zeroCu: true,
+        icon: <BarChart3 className="w-4 h-4 text-lab-secondary" />,
         onSelect: () => onNavigate('/analytics'),
       },
     ];
 
-    if (canAllocateGpu) {
-      base.push(
-        {
-          id: 'gpu-start-l4',
-          group: t.cmdGroupGpu,
-          label: `${t.gpuStartBtn}: NVIDIA L4 (24GB · 1.60 CU/hr)`,
-          keywords: 'start allocate gpu l4 balanced 启动 分配',
-          icon: <Cpu className="w-4 h-4 text-accent-emerald" />,
-          onSelect: () => {
-            onNavigate('/');
-            onOpenStartGpu('L4');
-          },
-        },
-        {
-          id: 'gpu-start-g4',
-          group: t.cmdGroupGpu,
-          label: `${t.gpuStartBtn}: RTX PRO 6000 G4 (96GB · 10.00 CU/hr)`,
-          keywords: 'start allocate gpu g4 96gb flagship 启动 大显存',
-          icon: <Cpu className="w-4 h-4 text-accent-cyan" />,
-          onSelect: () => {
-            onNavigate('/');
-            onOpenStartGpu('G4');
-          },
-        }
-      );
+    if (isAdmin) {
+      list.push({
+        id: 'nav-admin',
+        group: navGroup,
+        label: isZh ? '前往算力管控控制台' : 'Go to Admin Fleet Console',
+        keywords: 'admin fleet quotas approvals 管理 算力管控 审批',
+        zeroCu: true,
+        icon: <Shield className="w-4 h-4 text-sig-notice" />,
+        onSelect: () => onNavigate('/admin'),
+      });
     }
 
-    base.push(
+    list.push(
       {
-        id: 'gpu-smi',
-        group: t.cmdGroupGpu,
-        label: t.actionNvidiaSmi,
-        keywords: 'nvidia-smi snapshot telemetry vram 快照 显存 诊断',
-        icon: <Activity className="w-4 h-4 text-accent-cyan" />,
-        onSelect: onRunNvidiaSmi,
-      },
-      {
-        id: 'gpu-refresh',
-        group: t.cmdGroupGpu,
-        label: t.refreshBtn,
-        keywords: 'refresh sync cu balance 刷新 同步',
-        icon: <Activity className="w-4 h-4 text-accent-emerald" />,
-        onSelect: onRefreshState,
-      },
-      {
-        id: 'gpu-emergency-stop',
-        group: t.cmdGroupGpu,
-        label: t.emergencyStopBtn,
-        keywords: 'emergency stop all kill halt 紧急全停 停止',
-        danger: true,
-        icon: <OctagonAlert className="w-4 h-4 text-accent-rose" />,
-        onSelect: onOpenEmergencyStop,
-      },
-      {
-        id: 'tool-llama',
-        group: t.cmdGroupTools,
-        label: `${t.toolDeployBtn}: LLaMA-Factory`,
-        keywords: 'deploy llama factory finetune qlora 部署 微调',
-        icon: <Rocket className="w-4 h-4 text-accent-amber" />,
-        onSelect: () => {
-          onNavigate('/tools');
-          onDeployToolQuick('llama');
-        },
-      },
-      {
-        id: 'tool-comfy',
-        group: t.cmdGroupTools,
-        label: `${t.toolDeployBtn}: ComfyUI`,
-        keywords: 'deploy comfyui video diffusion 部署 视频',
-        icon: <Rocket className="w-4 h-4 text-accent-cyan" />,
-        onSelect: () => {
-          onNavigate('/tools');
-          onDeployToolQuick('comfy');
-        },
-      },
-      {
-        id: 'pref-theme',
-        group: t.cmdGroupPrefs,
-        label: t.toggleThemeLabel,
-        keywords: 'theme dark light mode 主题 暗色 亮色',
-        icon: <SunMoon className="w-4 h-4 text-accent-amber" />,
-        onSelect: onToggleTheme,
-      },
-      {
-        id: 'pref-lang',
-        group: t.cmdGroupPrefs,
-        label: `${t.toggleLangLabel} (ZH / EN)`,
-        keywords: 'language english chinese zh en 语言 中文 英文',
-        icon: <Languages className="w-4 h-4 text-accent-cyan" />,
-        onSelect: onToggleLang,
+        id: 'pref-refresh',
+        group: prefGroup,
+        label: isZh ? '立即同步遥测状态' : 'Sync Telemetry Now',
+        keywords: 'refresh sync telemetry 刷新 同步',
+        zeroCu: true,
+        icon: <RefreshCw className="w-4 h-4 text-lab-secondary" />,
+        onSelect: () => onRefreshState(),
       },
       {
         id: 'pref-terminal',
-        group: t.cmdGroupPrefs,
-        label: t.termTitle,
-        keywords: 'terminal logs sse events drawer 终端 日志 事件',
-        icon: <Terminal className="w-4 h-4 text-accent-emerald" />,
-        onSelect: onToggleTerminal,
+        group: prefGroup,
+        label: isZh ? '切换事件日志抽屉' : 'Toggle Event Log Drawer',
+        keywords: 'terminal sse logs drawer 日志 终端',
+        zeroCu: true,
+        icon: <Terminal className="w-4 h-4 text-lab-secondary" />,
+        onSelect: () => onToggleTerminal(),
+      },
+      {
+        id: 'pref-theme',
+        group: prefGroup,
+        label: isZh ? '切换深色 / 浅色主题' : 'Toggle Dark / Light Theme',
+        keywords: 'theme dark light 主题 深色 浅色',
+        zeroCu: true,
+        icon: <SunMoon className="w-4 h-4 text-lab-secondary" />,
+        onSelect: () => onToggleTheme(),
+      },
+      {
+        id: 'pref-lang',
+        group: prefGroup,
+        label: isZh ? '切换语言 (中文 / EN)' : 'Switch Language (ZH / EN)',
+        keywords: 'lang language chinese english 语言 中英文',
+        zeroCu: true,
+        icon: <Languages className="w-4 h-4 text-lab-secondary" />,
+        onSelect: () => onToggleLang(),
       }
     );
-    return base;
+
+    if (canAllocateGpu) {
+      const allowedSet = allowedAccelerators?.length ? new Set(allowedAccelerators.map((g) => g.toUpperCase())) : null;
+      for (const gpu of ['T4', 'L4', 'A100', 'G4', 'H100'] as AcceleratorId[]) {
+        if (allowedSet && !allowedSet.has(gpu)) continue;
+        list.push({
+          id: `preview-gpu-${gpu.toLowerCase()}`,
+          group: gpuGroup,
+          label: isZh
+            ? `打开 ${gpu} 费用预览收据（不自动扣费）`
+            : `Open ${gpu} Cost Receipt Preview (0 CU)`,
+          keywords: `preview quote start gpu ${gpu.toLowerCase()} 预览 费用 启动`,
+          zeroCu: true,
+          icon: <Activity className="w-4 h-4 text-sig-active" />,
+          onSelect: () => onOpenStartGpu(gpu),
+        });
+      }
+    }
+
+    if (canStopAll) {
+      list.push({
+        id: 'safety-stop-all',
+        group: gpuGroup,
+        label: isZh ? '打开紧急全停确认窗' : 'Open Emergency Stop All Dialog',
+        keywords: 'stop emergency kill 紧急 停止 全停',
+        zeroCu: true,
+        danger: true,
+        icon: <OctagonAlert className="w-4 h-4 text-sig-danger" />,
+        onSelect: () => onOpenEmergencyStop(),
+      });
+    }
+
+    return list;
   }, [
-    t,
+    isZh,
+    isAdmin,
     canAllocateGpu,
+    canStopAll,
+    allowedAccelerators,
     onNavigate,
     onOpenStartGpu,
-    onRunNvidiaSmi,
-    onRefreshState,
     onOpenEmergencyStop,
-    onDeployToolQuick,
+    onRefreshState,
     onToggleTheme,
     onToggleLang,
     onToggleTerminal,
@@ -236,120 +243,71 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     return actions.filter(
       (a) =>
         a.label.toLowerCase().includes(q) ||
-        a.group.toLowerCase().includes(q) ||
-        a.keywords.toLowerCase().includes(q)
+        a.keywords.toLowerCase().includes(q) ||
+        a.group.toLowerCase().includes(q)
     );
   }, [actions, query]);
-
-  const activeIndexRef = useRef(activeIndex);
-  activeIndexRef.current = activeIndex;
-  const filteredRef = useRef(filtered);
-  filteredRef.current = filtered;
-  const onCloseRef = useRef(onClose);
-  onCloseRef.current = onClose;
-
-  const runAction = (action: CommandAction | undefined) => {
-    if (!action) return;
-    onCloseRef.current();
-    window.setTimeout(() => action.onSelect(), 0);
-  };
 
   useEffect(() => {
     setActiveIndex(0);
   }, [query, open]);
 
   useEffect(() => {
-    if (!open) return;
-    const el = optionRefs.current[activeIndex];
-    if (el && typeof el.scrollIntoView === 'function') {
-      el.scrollIntoView({ block: 'nearest' });
+    if (open) {
+      optionRefs.current[activeIndex]?.scrollIntoView({ block: 'nearest' });
     }
   }, [activeIndex, open]);
 
   useEffect(() => {
-    if (!open) return;
-
+    if (!open) {
+      setQuery('');
+      return;
+    }
     previousFocusRef.current =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
     pushModalLayer(layerId);
 
-    setQuery('');
-    inputRef.current?.focus();
-    const timer = window.setTimeout(() => {
-      if (isTopmostModalLayer(layerId)) {
-        inputRef.current?.focus();
-      }
-    }, 0);
+    const rafId = window.requestAnimationFrame(() => {
+      inputRef.current?.focus();
+    });
 
-    const handleGlobalKey = (e: KeyboardEvent) => {
+    const handleKeyDown = (e: KeyboardEvent) => {
       if (!isTopmostModalLayer(layerId)) return;
       if (e.isComposing || e.keyCode === 229) return;
-
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
-        e.stopImmediatePropagation();
         onCloseRef.current();
         return;
       }
-
       if (e.key === 'Tab') {
         trapTabWithin(dialogRef.current, e);
-        return;
-      }
-
-      if (e.key === 'ArrowDown') {
-        const list = filteredRef.current;
-        if (list.length > 0) {
-          e.preventDefault();
-          const nextIdx = (activeIndexRef.current + 1) % list.length;
-          setActiveIndex(nextIdx);
-          if (document.activeElement !== inputRef.current) {
-            optionRefs.current[nextIdx]?.focus();
-          }
-        }
-      } else if (e.key === 'ArrowUp') {
-        const list = filteredRef.current;
-        if (list.length > 0) {
-          e.preventDefault();
-          const prevIdx = (activeIndexRef.current - 1 + list.length) % list.length;
-          setActiveIndex(prevIdx);
-          if (document.activeElement !== inputRef.current) {
-            optionRefs.current[prevIdx]?.focus();
-          }
-        }
-      } else if (e.key === 'Enter') {
-        // Only intercept Enter when focus is inside the search input;
-        // focused option buttons and the close button fire their own native onClick!
-        if (document.activeElement !== inputRef.current) {
-          return;
-        }
-        const list = filteredRef.current;
-        const picked = list[activeIndexRef.current];
-        if (picked) {
-          e.preventDefault();
-          runAction(picked);
-        }
       }
     };
 
-    window.addEventListener('keydown', handleGlobalKey, true);
+    window.addEventListener('keydown', handleKeyDown, true);
     return () => {
-      window.clearTimeout(timer);
-      window.removeEventListener('keydown', handleGlobalKey, true);
+      window.cancelAnimationFrame(rafId);
+      window.removeEventListener('keydown', handleKeyDown, true);
       removeModalLayer(layerId);
       const prev = previousFocusRef.current;
       if (prev && document.contains(prev)) {
-        window.setTimeout(() => prev.focus(), 0);
+        window.requestAnimationFrame(() => prev.focus());
       }
     };
   }, [open, layerId]);
 
-  if (!open) return null;
+  if (!open || typeof document === 'undefined') return null;
 
-  return (
+  const execute = (action: CommandAction) => {
+    onClose();
+    action.onSelect();
+  };
+
+  return createPortal(
     <div
-      className="fixed inset-0 z-[60] flex items-start justify-center pt-14 sm:pt-24 px-3 bg-black/70 backdrop-blur-xs"
+      style={{ zIndex: 'var(--z-palette, 60)' }}
+      className="fixed inset-0 flex items-start justify-center pt-16 sm:pt-24 px-3 bg-black/75"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget && isTopmostModalLayer(layerId)) {
           onClose();
@@ -361,82 +319,115 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         ref={dialogRef}
         role="dialog"
         aria-modal="true"
-        aria-label={t.cmdPaletteBtn}
-        tabIndex={-1}
+        aria-label={isZh ? '命令面板' : 'Command Palette'}
         data-testid="command-palette"
-        className="lab-surface w-full max-w-xl rounded-xl overflow-hidden flex flex-col max-h-[78dvh]"
+        className="lab-panel w-full max-w-xl overflow-hidden flex flex-col"
+        style={{
+          borderRadius: 'var(--radius-modal, 12px)',
+          maxHeight: 'min(72dvh, calc(var(--vv-h, 100dvh) - 96px))',
+        }}
       >
-        <div className="flex items-center gap-2.5 px-3.5 py-2.5 border-b">
-          <Search className="w-4 h-4 text-accent-cyan shrink-0" />
+        <div
+          className="flex items-center gap-2.5 px-3.5 py-2.5"
+          style={{ borderBottom: '1px solid var(--border-subtle)' }}
+        >
+          <Search className="w-4 h-4 text-lab-muted shrink-0" />
           <input
             ref={inputRef}
             type="text"
+            role="combobox"
+            aria-expanded="true"
+            aria-controls={`${layerId}-listbox`}
+            aria-activedescendant={filtered[activeIndex] ? `${layerId}-opt-${filtered[activeIndex]!.id}` : undefined}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder={t.cmdSearchPlaceholder}
-            aria-label={t.cmdSearchPlaceholder}
+            onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+              if (e.key === 'ArrowDown') {
+                e.preventDefault();
+                setActiveIndex((prev) =>
+                  filtered.length === 0 ? 0 : (prev + 1) % filtered.length
+                );
+              } else if (e.key === 'ArrowUp') {
+                e.preventDefault();
+                setActiveIndex((prev) =>
+                  filtered.length === 0 ? 0 : (prev - 1 + filtered.length) % filtered.length
+                );
+              } else if (e.key === 'Enter' && filtered[activeIndex]) {
+                e.preventDefault();
+                execute(filtered[activeIndex]!);
+              }
+            }}
+            placeholder={
+              isZh
+                ? '搜索页面导航、主题切换或费用预览（回车绝不直接扣费）...'
+                : 'Search navigation, settings, or cost preview (Enter never bills)...'
+            }
             data-testid="command-palette-input"
-            className="w-full min-h-11 bg-transparent text-sm text-lab-primary placeholder:text-lab-muted focus:outline-none"
+            className="flex-1 min-w-0 bg-transparent text-sm text-lab-primary placeholder:text-lab-muted min-h-10"
           />
           <button
             type="button"
             onClick={onClose}
-            aria-label={t.closeDialogLabel}
-            className="btn-surface min-h-11 min-w-11 inline-flex items-center justify-center rounded-lg shrink-0"
+            aria-label="Close"
+            className="lab-btn lab-btn-ghost min-h-10 min-w-10 p-0"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
-        <div className="overflow-y-auto p-2 space-y-1 flex-1" role="listbox">
+        <div id={`${layerId}-listbox`} className="overflow-y-auto p-2 space-y-1 flex-1" role="listbox">
           {filtered.length === 0 ? (
-            <div className="py-8 text-center text-sm text-lab-secondary">{t.cmdNoResults}</div>
+            <div className="px-3 py-8 text-center text-xs text-lab-muted">
+              {isZh ? '未找到匹配命令' : 'No matching commands'}
+            </div>
           ) : (
             filtered.map((item, idx) => {
-              const isSelected = idx === activeIndex;
+              const selected = idx === activeIndex;
               return (
                 <button
                   key={item.id}
+                  id={`${layerId}-opt-${item.id}`}
                   ref={(el) => {
                     optionRefs.current[idx] = el;
                   }}
                   type="button"
                   role="option"
-                  aria-selected={isSelected}
-                  data-testid={`cmd-item-${item.id}`}
+                  aria-selected={selected}
+                  data-testid={`cmd-${item.id}`}
                   onMouseEnter={() => setActiveIndex(idx)}
-                  onFocus={() => setActiveIndex(idx)}
-                  onClick={() => runAction(item)}
-                  className={`w-full min-h-11 px-3 py-2 rounded-lg flex items-center justify-between gap-3 text-left transition-colors ${
-                    isSelected
-                      ? 'badge-cyan'
-                      : 'border border-transparent hover:bg-black/5 dark:hover:bg-white/5'
-                  }`}
+                  onClick={() => execute(item)}
+                  className="w-full min-h-11 px-3 py-2 rounded-md flex items-center justify-between gap-3 text-left text-sm"
+                  style={{
+                    backgroundColor: selected ? 'var(--bg-elevated)' : 'transparent',
+                    color: item.danger ? 'var(--sig-danger)' : 'var(--text-primary)',
+                  }}
                 >
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <span className="shrink-0">{item.icon}</span>
-                    <div className="min-w-0">
-                      <div
-                        className={`text-sm font-medium break-anywhere ${
-                          item.danger ? 'text-accent-rose' : 'text-lab-primary'
-                        }`}
-                      >
-                        {item.label}
-                      </div>
-                      <div className="text-[11px] text-lab-muted truncate">{item.group}</div>
-                    </div>
-                  </div>
+                  <span className="flex items-center gap-2.5 min-w-0">
+                    {item.icon}
+                    <span className="truncate">{item.label}</span>
+                  </span>
+                  <span className="text-xs text-lab-muted shrink-0">{item.group}</span>
                 </button>
               );
             })
           )}
         </div>
 
-        <div className="px-4 py-2 border-t text-[11px] text-lab-secondary flex items-center justify-between">
-          <span>{t.cmdHintFooter}</span>
-          <span className="font-mono">Ctrl+K / ⌘K</span>
+        <div
+          className="px-3.5 py-2 flex items-center justify-between text-xs text-lab-muted"
+          style={{
+            borderTop: '1px solid var(--border-subtle)',
+            backgroundColor: 'var(--bg-elevated)',
+          }}
+        >
+          <span>{isZh ? '↑↓ 选择 · Enter 执行 · Esc 关闭' : '↑↓ Move · Enter Run · Esc Close'}</span>
+          <span className="lab-mono">0 CU</span>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body
   );
 };
+
+export default CommandPalette;

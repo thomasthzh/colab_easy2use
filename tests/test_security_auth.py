@@ -140,8 +140,12 @@ async def test_auth_mode_token_bearer_cookie_and_401_envelope(app_context_factor
         )
         assert tampered.status_code == 401
 
-        # Logout invalidates cookie session
-        logout = await ctx.client.post("/api/v1/auth/logout")
+        # Logout invalidates cookie session (BE-01 requires Origin/Sec-Fetch-Site/Referer on cookie writes)
+        logout_csrf = await ctx.client.post("/api/v1/auth/logout")
+        assert logout_csrf.status_code == 403
+        logout = await ctx.client.post(
+            "/api/v1/auth/logout", headers={"Origin": "http://127.0.0.1:18990"}
+        )
         assert logout.status_code == 200
         ctx.client.cookies.clear()
         after_logout = await ctx.client.get("/api/v1/auth/me")
@@ -730,7 +734,10 @@ def test_proxy_strips_trailer_forward_auth_plugin_secrets_and_preserves_tb_prefi
 
 def test_cors_wildcard_with_credentials_rejected(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """P2-04: Credentialed wildcard CORS '*' MUST be rejected at app startup."""
-    from tests.conftest import create_isolated_app
+    try:
+        from tests.conftest import create_isolated_app
+    except ModuleNotFoundError:
+        from conftest import create_isolated_app
 
     with pytest.raises(ValueError):
         create_isolated_app(
@@ -775,6 +782,7 @@ class MultiUserPlugin:
     async def logout(self, request: Request, response: Response):
         self.logout_calls += 1
         response.delete_cookie("custom_auth_cookie", path="/")
+        return {"ok": True, "session_revoked": True}
 
 
 def register_auth(app, state):
@@ -930,6 +938,21 @@ def register_auth(app, state):
         )
         assert r_qctrl.status_code == 403
 
+        # Seed explicit compute quota for non-admin Alice (v2 fail-closed BE-P0-04)
+        from colab_easy2use.auth.base import MICRO_CU_SCALE, QuotaProfile
+        await ctx.state.repos.user_quotas.upsert_with_occ(
+            "alice",
+            QuotaProfile(
+                compute_enabled=True,
+                plan_name="member",
+                period_cu_cap_uc=100 * MICRO_CU_SCALE,
+                daily_cu_cap_uc=50 * MICRO_CU_SCALE,
+                session_cu_cap_uc=20 * MICRO_CU_SCALE,
+                allowed_accelerators=("T4", "L4"),
+            ),
+            actor="admin",
+        )
+
         # Alice launches a session and creates a private dataset + job
         s_alice = await ctx.client.post(
             "/api/v1/gpu/start",
@@ -1020,6 +1043,32 @@ async def test_proxy_blocks_upstream_set_cookie_overwriting_gateway_auth(
 
         ctx.app.state.proxy_transport = FakeUpstreamTransport()
 
+        # BE-02: unbound GPU tool proxy MUST fail closed with 503 tunnel_not_ready
+        unbound = await ctx.client.get(
+            "/llama/status",
+            headers={"Authorization": f"Bearer {test_tok}"},
+        )
+        assert unbound.status_code == 503
+
+        await ctx.client.post(
+            "/api/v1/gpu/start",
+            headers={"Authorization": f"Bearer {test_tok}"},
+            json={"accelerator": "T4", "session_name": "tok-tunnel-vm", "confirmed": True},
+        )
+        # Wait briefly for mock session to settle in RUNNING state
+        import asyncio
+        for _ in range(50):
+            s_rows = await ctx.state.repos.sessions.list_active(provider_scope=ctx.state.config.provider_scope)
+            if any(r.get("name") == "tok-tunnel-vm" and r.get("status") == "RUNNING" for r in s_rows):
+                break
+            await asyncio.sleep(0.02)
+        s_row = next(r for r in s_rows if r.get("name") == "tok-tunnel-vm")
+        await ctx.state.tunnels.start(
+            session_name=s_row["name"],
+            provider_id=s_row["provider_id"],
+            session_id=s_row["id"],
+            owner=s_row["owner"],
+        )
         resp = await ctx.client.get(
             "/llama/status",
             headers={"Authorization": f"Bearer {test_tok}"},
@@ -1084,8 +1133,24 @@ def register_auth(app, state):
         env_overrides={
             "COLAB_AUTH_MODE": "plugin",
             "COLAB_AUTH_PLUGIN": f"{plugin_file}:register_auth",
+            "COLAB_MAX_CONCURRENT_SESSIONS": "2",
         }
     ) as ctx:
+        # Seed explicit compute quotas for Alice and Bob (v2 fail-closed BE-P0-04)
+        from colab_easy2use.auth.base import MICRO_CU_SCALE, QuotaProfile
+        for _u in ("alice", "bob"):
+            await ctx.state.repos.user_quotas.upsert_with_occ(
+                _u,
+                QuotaProfile(
+                    compute_enabled=True,
+                    plan_name="member",
+                    period_cu_cap_uc=100 * MICRO_CU_SCALE,
+                    daily_cu_cap_uc=50 * MICRO_CU_SCALE,
+                    session_cu_cap_uc=20 * MICRO_CU_SCALE,
+                    allowed_accelerators=("T4", "L4"),
+                ),
+                actor="admin",
+            )
         # P1-03: While Alice is starting a private session, Bob MUST NOT see Alice's session name in busy_action
         ctx.provider.allocate_delay_s = 0.2
         alice_task = asyncio.create_task(
@@ -1120,6 +1185,7 @@ def register_auth(app, state):
             session_name=alice_sess["name"],
             provider_id=alice_sess["provider_id"],
             **({"session_id": alice_sess["id"]} if "session_id" in ctx.state.tunnels.start.__code__.co_varnames else {}),
+            **({"owner": "alice"} if "owner" in ctx.state.tunnels.start.__code__.co_varnames else {}),
         )
 
         class DummyUpstreamTransport(httpx.AsyncBaseTransport):
@@ -1131,10 +1197,21 @@ def register_auth(app, state):
 
         ctx.app.state.proxy_transport = DummyUpstreamTransport()
 
-        # Bob MUST receive 403 even though Bob owns another running session ('bob-own-vm')!
+        # Under v2 MultiSlotTunnelRegistry (BE-P0-13), Bob MUST receive 403 when explicitly targeting Alice's slot,
+        # and once Bob's own slot is closed he MUST NOT fall back to Alice's active tunnel slot!
+        bob_sess = bob_start.json()["session"]
+        bob_cross = await ctx.client.get(
+            f"/llama/status?session_id={alice_sess['id']}", headers={"X-User": "bob"}
+        )
+        assert bob_cross.status_code == 403, (
+            f"Cross-owner explicit tunnel proxy bypass! Bob accessed Alice's tunnel with status {bob_cross.status_code}"
+        )
+
+        if hasattr(ctx.state.tunnels, "close_tunnel"):
+            await ctx.state.tunnels.close_tunnel(bob_sess["id"])
         bob_proxy = await ctx.client.get("/llama/status", headers={"X-User": "bob"})
-        assert bob_proxy.status_code == 403, (
-            f"Cross-owner tunnel proxy bypass! Bob accessed Alice's tunnel with status {bob_proxy.status_code}"
+        assert bob_proxy.status_code in {403, 503}, (
+            f"Cross-owner tunnel proxy fallback bypass! Bob accessed Alice's tunnel with status {bob_proxy.status_code}"
         )
 
         # Alice (tunnel owner) MUST still succeed
@@ -1160,6 +1237,28 @@ async def test_proxy_rewrites_relative_redirect_under_tool_prefix(app_context_fa
 
         ctx.app.state.proxy_transport = RedirectingTransport()
 
+        # BE-02: unbound GPU tool proxy MUST fail closed with 503 tunnel_not_ready
+        unbound = await ctx.client.get("/llama/app", follow_redirects=False)
+        assert unbound.status_code == 503
+
+        start_r = await ctx.client.post(
+            "/api/v1/gpu/start",
+            json={"accelerator": "T4", "session_name": "redir-tunnel-vm", "confirmed": True},
+        )
+        assert start_r.status_code in {200, 202}
+        import asyncio
+        for _ in range(50):
+            s_rows = await ctx.state.repos.sessions.list_active(provider_scope=ctx.state.config.provider_scope)
+            if any(r.get("name") == "redir-tunnel-vm" and r.get("status") == "RUNNING" for r in s_rows):
+                break
+            await asyncio.sleep(0.02)
+        s_row = next(r for r in s_rows if r.get("name") == "redir-tunnel-vm")
+        await ctx.state.tunnels.start(
+            session_name=s_row["name"],
+            provider_id=s_row["provider_id"],
+            session_id=s_row["id"],
+            owner=s_row["owner"],
+        )
         r_rel = await ctx.client.get("/llama/app", follow_redirects=False)
         assert r_rel.status_code == 302
         assert r_rel.headers["location"].startswith("/llama/"), (
@@ -1250,8 +1349,24 @@ def register_auth(app, state):
         env_overrides={
             "COLAB_AUTH_MODE": "plugin",
             "COLAB_AUTH_PLUGIN": f"{plugin_file}:register_auth",
+            "COLAB_MAX_CONCURRENT_SESSIONS": "2",
         }
     ) as ctx:
+        # Seed explicit compute quotas for Alice and Bob (v2 fail-closed BE-P0-04)
+        from colab_easy2use.auth.base import MICRO_CU_SCALE, QuotaProfile
+        for _u in ("alice", "bob"):
+            await ctx.state.repos.user_quotas.upsert_with_occ(
+                _u,
+                QuotaProfile(
+                    compute_enabled=True,
+                    plan_name="member",
+                    period_cu_cap_uc=100 * MICRO_CU_SCALE,
+                    daily_cu_cap_uc=50 * MICRO_CU_SCALE,
+                    session_cu_cap_uc=20 * MICRO_CU_SCALE,
+                    allowed_accelerators=("T4", "L4"),
+                ),
+                actor="admin",
+            )
         s_alice = await ctx.client.post(
             "/api/v1/gpu/start",
             headers={"X-User": "alice"},
@@ -1294,9 +1409,16 @@ def register_auth(app, state):
 
         ctx.app.state.proxy_transport = DummyTransport()
 
-        # Alice is now rejected even though she still owns 'alice-vm'
+        # Explicit cross-owner targeting MUST be rejected (403), and after closing Alice's slot
+        # Alice MUST NOT route to Bob's active tunnel slot!
+        r_alice_cross = await ctx.client.get(
+            f"/llama/status?session_id={bob_sess['id']}", headers={"X-User": "alice"}
+        )
+        assert r_alice_cross.status_code == 403
+        if hasattr(ctx.state.tunnels, "close_tunnel"):
+            await ctx.state.tunnels.close_tunnel(alice_sess["id"])
         r_alice = await ctx.client.get("/llama/status", headers={"X-User": "alice"})
-        assert r_alice.status_code in {403, 409}
+        assert r_alice.status_code in {403, 409, 503}
         # Bob (current tunnel owner) succeeds
         r_bob = await ctx.client.get("/llama/status", headers={"X-User": "bob"})
         assert r_bob.status_code == 200
@@ -1321,6 +1443,19 @@ async def test_non_admin_running_gpu_survives_55_newer_stopped_sessions_in_state
             "COLAB_FORWARD_AUTH_ADMIN_USERS": "admin",
         }
     ) as ctx:
+        from colab_easy2use.auth.base import MICRO_CU_SCALE, QuotaProfile
+        await ctx.state.repos.user_quotas.upsert_with_occ(
+            "alice",
+            QuotaProfile(
+                compute_enabled=True,
+                plan_name="member",
+                period_cu_cap_uc=100 * MICRO_CU_SCALE,
+                daily_cu_cap_uc=50 * MICRO_CU_SCALE,
+                session_cu_cap_uc=20 * MICRO_CU_SCALE,
+                allowed_accelerators=("T4", "L4"),
+            ),
+            actor="admin",
+        )
         start_resp = await ctx.client.post(
             "/api/v1/gpu/start",
             headers={"X-Forwarded-User": "alice"},
@@ -1370,4 +1505,57 @@ def test_docker_compose_allows_non_token_auth_modes_without_required_token_inter
     assert "${COLAB_AUTH_TOKEN:-}" in text, (
         "docker-compose.yml should pass COLAB_AUTH_TOKEN via optional `${COLAB_AUTH_TOKEN:-}` while TokenAuthBackend fails closed."
     )
+
+
+@pytest.mark.asyncio
+async def test_r3_health_protection_loopback_proxy_header_and_revoked_cred_fail_closed(
+    app_context_factory,
+    mock_auth_plugin_factory,
+) -> None:
+    """C-02: /health/protection allows direct loopback & admin, denies proxied anon, non-admin, & revoked creds (403)."""
+    plugin, plugin_spec = mock_auth_plugin_factory()
+    admin_tok, _ = plugin.issue_token("usr_admin_0001")
+    member_tok, _ = plugin.issue_token("usr_member_0003")
+    revoked_tok, _ = plugin.issue_token("usr_learner_0002")
+    plugin.set_user_status("usr_learner_0002", "suspended")
+
+    async with app_context_factory(
+        env_overrides={
+            "COLAB_AUTH_MODE": "plugin",
+            "COLAB_AUTH_PLUGIN": plugin_spec,
+        }
+    ) as ctx:
+        # 1) Direct loopback anonymous healthcheck (0 proxy headers) -> 200
+        r_direct = await ctx.client.get("/health/protection")
+        assert r_direct.status_code == 200
+        assert r_direct.json().get("ok") is True
+
+        # 2) Any proxy forwarding header on anonymous request -> 403 fail-closed
+        for hdr_name, hdr_val in (
+            ("X-Forwarded-For", "198.51.100.5"),
+            ("X-Real-IP", "198.51.100.5"),
+            ("Forwarded", "for=198.51.100.5"),
+            ("X-Forwarded-Proto", "https"),
+            ("Via", "1.1 caddy"),
+            ("CF-Connecting-IP", "198.51.100.5"),
+        ):
+            r_prox = await ctx.client.get("/health/protection", headers={hdr_name: hdr_val})
+            assert r_prox.status_code == 403, f"Header {hdr_name} must deny anon /health/protection, got {r_prox.status_code}"
+
+        # 3) Authenticated non-admin even from direct loopback -> 403
+        r_member = await ctx.client.get("/health/protection", headers={"X-Mock-Session": member_tok})
+        assert r_member.status_code == 403
+
+        # 4) Suspended/revoked principal raising AuthForbiddenError -> 403 fail-closed
+        r_revoked = await ctx.client.get("/health/protection", headers={"X-Mock-Session": revoked_tok})
+        assert r_revoked.status_code == 403
+
+        # 5) Authenticated admin even through proxy headers -> 200
+        r_admin = await ctx.client.get(
+            "/health/protection",
+            headers={"X-Mock-Session": admin_tok, "X-Forwarded-For": "198.51.100.5"},
+        )
+        assert r_admin.status_code == 200
+        assert r_admin.json().get("ok") is True
+
 
