@@ -18,7 +18,7 @@ RUN npm run build && node scripts/check-budget.mjs \
 # ---------------------------------------------------------------------------
 # Stage 2: Python Wheel & Dependency Builder (Python 3.12 Slim Bookworm)
 # ---------------------------------------------------------------------------
-FROM python:3.12.9-slim-bookworm@sha256:728b517f060b88f9e41c7718560b4913e2561784369051763d445598a6f47047 AS python-builder
+FROM python:3.12.9-slim-bookworm@sha256:48a11b7ba705fd53bf15248d1f94d36c39549903c5d59edcfa2f3f84126e7b44 AS python-builder
 ARG INSTALL_COLAB_CLI=1
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -96,7 +96,7 @@ SH
 # ---------------------------------------------------------------------------
 # Stage 3: Minimal Non-Root Runtime (Python 3.12 Slim Bookworm)
 # ---------------------------------------------------------------------------
-FROM python:3.12.9-slim-bookworm@sha256:728b517f060b88f9e41c7718560b4913e2561784369051763d445598a6f47047 AS runtime
+FROM python:3.12.9-slim-bookworm@sha256:48a11b7ba705fd53bf15248d1f94d36c39549903c5d59edcfa2f3f84126e7b44 AS runtime
 ENV PATH="/opt/venv/bin:${PATH}" \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
