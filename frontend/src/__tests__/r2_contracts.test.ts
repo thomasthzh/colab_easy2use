@@ -596,7 +596,7 @@ describe('FE-10 · StopOperation, Compile Ticket Race, Dataset Revision, SSE & L
     const pkgJson = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')) as { version: string };
 
     const staleTag = 'v2.' + '0';
-    expect(pkgJson.version).toBe('2.1.0');
+    expect(pkgJson.version).toBe('2.1.1');
     expect(tokensCss).toContain('v2.1');
     expect(primsCss).toContain('v2.1');
     expect(tokensCss).not.toContain(staleTag);

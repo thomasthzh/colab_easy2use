@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Iterable, Mapping
 from urllib.parse import parse_qs, parse_qsl, urlencode, urlparse
 
-MARIMO_LAB_VERSION: str = "2.1.0"
+MARIMO_LAB_VERSION: str = "2.1.1"
 NOTEBOOKS_DIR: Path = Path(__file__).resolve().parent
 LORA_NOTEBOOK: Path = NOTEBOOKS_DIR / "01_lora_and_gpu_lab.py"
 DIFFUSION_NOTEBOOK: Path = NOTEBOOKS_DIR / "02_diffusion_and_quant_lab.py"

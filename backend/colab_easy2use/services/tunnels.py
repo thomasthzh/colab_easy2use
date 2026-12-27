@@ -32,7 +32,7 @@ TUNNEL_RECONNECT_BACKOFF_S: tuple[float, ...] = (1.0, 3.0, 8.0)
 TUNNEL_STABILITY_WINDOW_S: float = 60.0
 MARIMO_HEALTHZ_PATH: str = "/marimo/healthz"
 MARIMO_HEALTHZ_TIMEOUT_S: float = 1.0
-MARIMO_EXPECTED_VERSION: str = "2.1.0"
+MARIMO_EXPECTED_VERSION: str = "2.1.1"
 
 SSH_TUNNEL_HARDENED_OPTIONS: tuple[str, ...] = (
     "-o",

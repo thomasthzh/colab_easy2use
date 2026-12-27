@@ -621,7 +621,11 @@ class AppState:
             await self._rebuild_state_snapshot()
             return usage
         except Exception as exc:
-            logger.warning("Background usage refresh failed: %s", exc)
+            logger.warning(
+                "Background usage refresh failed (%s): %s",
+                type(exc).__name__,
+                str(exc) or repr(exc),
+            )
             self._fallback_usage_stale = True
             self._usage_error = "Unable to refresh live provider usage; retrying in background."
             self._usage_fail_streak += 1

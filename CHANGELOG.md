@@ -2,6 +2,18 @@
 
 All notable changes to `colab_easy2use` are documented in this file and grounded directly in git history.
 
+## [2.1.1] — Live Reliability, Structured Logging, CI Determinism & Zero-Warning Suite
+
+### Reliability & Diagnostics
+- Upgraded background usage refresh and startup provider reconcile warning logs to include exception class name and fallback `repr(exc)`, eliminating blank warning lines on empty-message exceptions (`state.py`, `services/sessions.py`).
+- Clarified subprocess-scoped `COLAB_PROXY` + headless `colab_file_keyring.FileKeyring` alignment for real `google-colab-cli 0.8.1` invocations without setting process-wide proxy variables.
+
+### CI, Test Hygiene & Lockfile Determinism
+- Pinned `uv 0.12.9` in GitHub Actions `lockfile-check` to eliminate `pycparser` marker drift between environments.
+- Added `Pillow` to Track A hygiene/backend CI jobs and wired `static-dist` artifact download into backend unit jobs so RFC 9110 static negotiation & `HEAD /assets/design-tokens.css` tests run in full CI parity.
+- Updated `Dockerfile` `python:3.12.9-slim-bookworm` base image pin to its current immutable Docker Hub manifest digest (`sha256:48a11b7ba705fd53bf15248d1f94d36c39549903c5d59edcfa2f3f84126e7b44`), restoring green 8/8 CI including BuildKit smoke builds (`INSTALL_COLAB_CLI=0` and `1`).
+- Configured `asyncio_default_fixture_loop_scope = "function"` in `pyproject.toml` and migrated deprecated per-request `httpx` `cookies=` kwargs in `tests/test_stage5_regressions.py` to explicit `Cookie` headers for a clean zero-warning test suite.
+
 ## [2.1.0] — Production Hardening, Schema v3, 0-CU Learning Studio & Marimo Dual Labs
 
 ### Security, Auth, RFC 9110 Static & Reverse Proxy

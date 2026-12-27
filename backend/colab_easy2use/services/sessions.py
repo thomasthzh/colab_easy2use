@@ -414,7 +414,11 @@ class SessionService:
         try:
             remote_runtimes = await self.provider.list_runtimes()
         except Exception as exc:
-            logger.warning("Startup provider reconcile skipped due to error: %s", exc)
+            logger.warning(
+                "Startup provider reconcile skipped (%s): %s",
+                type(exc).__name__,
+                str(exc) or repr(exc),
+            )
             # Round 9 P0-01/P0-06: Even when provider inventory is unreachable on boot,
             # transition persisted STARTING rows into CLEANUP_PENDING (with elapsed CU accrued
             # from created_at!) so watchdog retries them once inventory recovers!

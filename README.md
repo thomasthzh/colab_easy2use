@@ -6,7 +6,7 @@
 **先理解，再计算；每一次算力消费，都有明确的实验理由。**  
 **自托管 Google Colab 可视化控制平面、零算力消耗（0-CU）AI 学习实验室与整数 μCU 算力成本规划工作台。**
 
-`Version: 2.1.0` · `License: MIT` · `Python 3.12+` · `React 19 + Vite + Tailwind v4` · `Zero External CDN`
+`Version: 2.1.1` · `License: MIT` · `Python 3.12+` · `React 19 + Vite + Tailwind v4` · `Zero External CDN` · [CI Gate](https://github.com/thomasthzh/colab_easy2use/actions/workflows/ci.yml)
 
 ---
 

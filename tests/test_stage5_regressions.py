@@ -66,8 +66,8 @@ from colab_easy2use.services.usage_cache import UsageCache
 from colab_easy2use.state import ControllerLock, ControllerLockError
 
 
-def test_package_version_is_2_1_0() -> None:
-    assert colab_easy2use.__version__ == "2.1.0"
+def test_package_version_is_2_1_1() -> None:
+    assert colab_easy2use.__version__ == "2.1.1"
 
 
 async def test_r2_p0_09_head_design_tokens_returns_200_with_etag_vary_cache_control(
@@ -965,8 +965,10 @@ async def test_p0_16_backup_workbench_alias_lock_and_token_recovery_epoch(
         # Logout cookie1 -> HttpOnly on clear cookie + persisted revoked JTI (with Origin per BE-01 CSRF)
         logout1 = await ctx.client.post(
             "/api/v1/auth/logout",
-            cookies={SESSION_COOKIE_NAME: cookie1},
-            headers={"Origin": "http://127.0.0.1:18990"},
+            headers={
+                "Origin": "http://127.0.0.1:18990",
+                "Cookie": f"{SESSION_COOKIE_NAME}={cookie1}",
+            },
         )
         assert logout1.status_code == 200
         set_cookie_hdr = logout1.headers.get("set-cookie", "")
@@ -1007,11 +1009,11 @@ async def test_p0_16_backup_workbench_alias_lock_and_token_recovery_epoch(
         env_overrides={"COLAB_AUTH_MODE": "token", "COLAB_AUTH_TOKEN": "tok-stage5-secret"},
     ) as ctx2:
         r_revoked = await ctx2.client.get(
-            "/api/v1/auth/me", cookies={SESSION_COOKIE_NAME: cookie1}
+            "/api/v1/auth/me", headers={"Cookie": f"{SESSION_COOKIE_NAME}={cookie1}"}
         )
         assert r_revoked.status_code == 401
         r_valid = await ctx2.client.get(
-            "/api/v1/auth/me", cookies={SESSION_COOKIE_NAME: cookie2}
+            "/api/v1/auth/me", headers={"Cookie": f"{SESSION_COOKIE_NAME}={cookie2}"}
         )
         assert r_valid.status_code == 200
 
@@ -1030,7 +1032,7 @@ async def test_p0_16_backup_workbench_alias_lock_and_token_recovery_epoch(
         env_overrides={"COLAB_AUTH_MODE": "token", "COLAB_AUTH_TOKEN": "tok-stage5-secret"},
     ) as ctx3:
         r_old_epoch = await ctx3.client.get(
-            "/api/v1/auth/me", cookies={SESSION_COOKIE_NAME: cookie2}
+            "/api/v1/auth/me", headers={"Cookie": f"{SESSION_COOKIE_NAME}={cookie2}"}
         )
         assert r_old_epoch.status_code == 401
 
@@ -1039,7 +1041,7 @@ async def test_p0_16_backup_workbench_alias_lock_and_token_recovery_epoch(
         assert login3.status_code == 200
         cookie3 = login3.cookies.get(SESSION_COOKIE_NAME)
         r_new_epoch = await ctx3.client.get(
-            "/api/v1/auth/me", cookies={SESSION_COOKIE_NAME: cookie3}
+            "/api/v1/auth/me", headers={"Cookie": f"{SESSION_COOKIE_NAME}={cookie3}"}
         )
         assert r_new_epoch.status_code == 200
 
