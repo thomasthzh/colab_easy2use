@@ -65,6 +65,7 @@ export const App: React.FC = () => {
   const [moreSheetOpen, setMoreSheetOpen] = useState(false);
   const [stoppingBusy, setStoppingBusy] = useState(false);
   const [unlockingBusy, setUnlockingBusy] = useState(false);
+  const [syncingState, setSyncingState] = useState(false);
   const [inspectJobId, setInspectJobId] = useState<string | null>(null);
   const sseRef = useRef<ReturnType<typeof createSseClient> | null>(null);
 
@@ -115,6 +116,7 @@ export const App: React.FC = () => {
   const startFreshSse = useCallback(() => {
     const next = replaceSseClient(sseRef.current, {
       onAuthRevoked: () => {
+        sseRef.current?.stop();
         setAuthRequired(true);
       },
     });
@@ -124,6 +126,7 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     overviewCoordinator.setAuthRequiredHandler((err) => {
+      sseRef.current?.stop();
       const details = err.details ?? {};
       setAuthHint({
         mode: typeof details.auth_mode === 'string' ? details.auth_mode : null,
@@ -134,6 +137,7 @@ export const App: React.FC = () => {
 
     const sse = replaceSseClient(sseRef.current, {
       onAuthRevoked: () => {
+        sseRef.current?.stop();
         setAuthRequired(true);
       },
     });
@@ -298,12 +302,20 @@ export const App: React.FC = () => {
           route={prefs.route}
           navItems={navItems}
           sseStatus={ov.sseStatus}
+          isStale={ov.isStale}
+          paidStartLocked={ov.paidStartLockedByStaleness}
+          syncing={syncingState}
           hasActiveGpu={hasActiveGpu}
           mockMode={overview.mock_mode}
           canStopAll={canStopAll}
           canLogout={user.can_logout}
           logoutBusy={logoutBusy}
           onNavigate={navigate}
+          onSyncNow={() => {
+            if (syncingState) return;
+            setSyncingState(true);
+            void handleRefresh(true).finally(() => setSyncingState(false));
+          }}
           onToggleTerminal={() => uiPrefsStore.setTerminalOpen(!prefs.terminalOpen)}
           onOpenPalette={() => uiPrefsStore.setPaletteOpen(true)}
           onToggleLang={toggleLang}
@@ -447,13 +459,44 @@ export const App: React.FC = () => {
                   onRefreshState={handleRefresh}
                 />
               )}
-              {prefs.route === '/admin' && isAdmin && (
-                <AdminFleetView
-                  overview={overview}
-                  lang={prefs.lang}
-                  onRefreshState={handleRefresh}
-                />
-              )}
+              {prefs.route === '/admin' &&
+                (isAdmin ? (
+                  <AdminFleetView
+                    overview={overview}
+                    lang={prefs.lang}
+                    onRefreshState={handleRefresh}
+                  />
+                ) : !overview.bootstrapped ? (
+                  <ViewFallback lang={prefs.lang} />
+                ) : (
+                  <div
+                    role="alert"
+                    data-testid="admin-forbidden-card"
+                    className="lab-panel p-6 sm:p-8 max-w-md mx-auto my-8 text-center flex flex-col items-center gap-3"
+                  >
+                    <Shield
+                      className="w-8 h-8"
+                      style={{ color: 'var(--ink-danger)' }}
+                      aria-hidden="true"
+                    />
+                    <h2 className="text-base font-semibold text-lab-primary">
+                      {isZh ? '仅限管理员访问 (403)' : 'Admin Access Only (403)'}
+                    </h2>
+                    <p className="text-xs text-lab-secondary">
+                      {isZh
+                        ? '当前账户没有管理工作区权限，请返回驾驶舱。'
+                        : 'Your account does not have permission to access the admin workspace.'}
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => navigate('/')}
+                      data-testid="admin-back-to-cockpit-btn"
+                      className="lab-btn lab-btn-secondary lab-btn-sm mt-1"
+                    >
+                      {isZh ? '返回驾驶舱' : 'Back to Cockpit'}
+                    </button>
+                  </div>
+                ))}
             </Suspense>
           </ErrorBoundary>
         </main>

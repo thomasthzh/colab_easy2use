@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "colab-easy2use"
-version = "2.1.1"
+version = "2.1.2"
 description = "Self-hosted visual control plane, 0-CU AI learning studio, and integer-μCU Compute Unit planner for Google Colab."
 readme = "README.md"
 license = { text = "MIT" }

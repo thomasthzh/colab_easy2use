@@ -4,6 +4,8 @@ import type { EventLogItem } from '../types';
 
 export const HEARTBEAT_SUSPECT_MS = 27_000;
 export const HEARTBEAT_RECONNECT_MS = 39_000;
+export const IDLE_SYNC_INTERVAL_MS = 8_000;
+export const IDLE_SYNC_RETRY_MS = 4_000;
 const HIDDEN_DISCONNECT_MS = 15_000;
 const COALESCE_REFRESH_MS = 200;
 const MAX_BACKOFF_MS = 16_000;
@@ -54,6 +56,7 @@ export function createSseClient(opts: SseClientOptions = {}): SseClientControlle
   let consecutiveErrors = 0;
   let probingAuth = false;
   let resyncInFlight = false;
+  let idleSyncInFlight = false;
   let lastActivityAt = 0;
   let knownEventEpoch: string | null = parseValidEpoch(
     overviewCoordinator.getSnapshot().overview.event_epoch
@@ -61,6 +64,8 @@ export function createSseClient(opts: SseClientOptions = {}): SseClientControlle
   const boundAuthEpoch = opts.authEpoch ?? overviewCoordinator.getSnapshot().authEpoch;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   let watchdogTimer: ReturnType<typeof setInterval> | null = null;
+  let idleSyncTimer: ReturnType<typeof setInterval> | null = null;
+  let idleSyncRetryTimer: ReturnType<typeof setTimeout> | null = null;
   let hiddenTimer: ReturnType<typeof setTimeout> | null = null;
   let coalesceTimer: ReturnType<typeof setTimeout> | null = null;
   let pollTimer: ReturnType<typeof setTimeout> | null = null;
@@ -71,6 +76,17 @@ export function createSseClient(opts: SseClientOptions = {}): SseClientControlle
     generation !== globalSseGeneration ||
     overviewCoordinator.getSnapshot().authEpoch !== boundAuthEpoch;
 
+  const clearIdleSyncTimer = () => {
+    if (idleSyncTimer !== null) {
+      globalThis.clearInterval(idleSyncTimer);
+      idleSyncTimer = null;
+    }
+    if (idleSyncRetryTimer !== null) {
+      globalThis.clearTimeout(idleSyncRetryTimer);
+      idleSyncRetryTimer = null;
+    }
+  };
+
   const clearTimers = () => {
     if (reconnectTimer !== null) {
       globalThis.clearTimeout(reconnectTimer);
@@ -80,6 +96,7 @@ export function createSseClient(opts: SseClientOptions = {}): SseClientControlle
       globalThis.clearInterval(watchdogTimer);
       watchdogTimer = null;
     }
+    clearIdleSyncTimer();
     if (hiddenTimer !== null) {
       globalThis.clearTimeout(hiddenTimer);
       hiddenTimer = null;
@@ -95,6 +112,7 @@ export function createSseClient(opts: SseClientOptions = {}): SseClientControlle
   };
 
   const closeSource = () => {
+    clearIdleSyncTimer();
     if (source) {
       source.onopen = null;
       source.onmessage = null;
@@ -102,6 +120,57 @@ export function createSseClient(opts: SseClientOptions = {}): SseClientControlle
       source.close();
       source = null;
     }
+  };
+
+  const runIdleSync = (isRetry = false) => {
+    if (
+      isStaleInstance() ||
+      !source ||
+      (typeof document !== 'undefined' && document.visibilityState === 'hidden')
+    ) {
+      clearIdleSyncTimer();
+      return;
+    }
+    if (resyncInFlight || idleSyncInFlight) return;
+    idleSyncInFlight = true;
+    void overviewCoordinator
+      .refresh({ silent: true })
+      .then((synced) => {
+        if (synced) {
+          if (idleSyncRetryTimer !== null) {
+            globalThis.clearTimeout(idleSyncRetryTimer);
+            idleSyncRetryTimer = null;
+          }
+        } else if (
+          !isRetry &&
+          !isStaleInstance() &&
+          source &&
+          (typeof document === 'undefined' || document.visibilityState !== 'hidden') &&
+          idleSyncRetryTimer === null
+        ) {
+          idleSyncRetryTimer = globalThis.setTimeout(() => {
+            idleSyncRetryTimer = null;
+            runIdleSync(true);
+          }, IDLE_SYNC_RETRY_MS);
+        }
+      })
+      .finally(() => {
+        idleSyncInFlight = false;
+      });
+  };
+
+  const startIdleSyncTimer = () => {
+    if (
+      isStaleInstance() ||
+      !source ||
+      (typeof document !== 'undefined' && document.visibilityState === 'hidden')
+    ) {
+      return;
+    }
+    if (idleSyncTimer !== null) return;
+    idleSyncTimer = globalThis.setInterval(() => {
+      runIdleSync(false);
+    }, IDLE_SYNC_INTERVAL_MS);
   };
 
   const stopInternal = () => {
@@ -325,6 +394,7 @@ export function createSseClient(opts: SseClientOptions = {}): SseClientControlle
       attempt = 0;
       consecutiveErrors = 0;
       overviewCoordinator.setSseStatus('live');
+      startIdleSyncTimer();
     };
 
     es.onmessage = (msg) => {
@@ -374,6 +444,7 @@ export function createSseClient(opts: SseClientOptions = {}): SseClientControlle
   const onVisibilityChange = () => {
     if (isStaleInstance()) return;
     if (document.visibilityState === 'hidden') {
+      clearIdleSyncTimer();
       if (pollTimer !== null) {
         globalThis.clearTimeout(pollTimer);
         pollTimer = null;
@@ -390,6 +461,9 @@ export function createSseClient(opts: SseClientOptions = {}): SseClientControlle
       if (hiddenTimer !== null) {
         globalThis.clearTimeout(hiddenTimer);
         hiddenTimer = null;
+      }
+      if (source) {
+        startIdleSyncTimer();
       }
       void overviewCoordinator.refresh({ silent: true }).then(() => {
         if (!isStaleInstance() && !source) {

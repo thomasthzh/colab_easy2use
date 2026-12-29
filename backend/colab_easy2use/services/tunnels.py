@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Literal, Protocol, runtime_checkable
 
+from .. import __version__
 from ..config import REMOTE_TOOL_PORTS, Settings
 from ..providers.base import ColabProvider
 from .events import EventBus
@@ -32,7 +33,7 @@ TUNNEL_RECONNECT_BACKOFF_S: tuple[float, ...] = (1.0, 3.0, 8.0)
 TUNNEL_STABILITY_WINDOW_S: float = 60.0
 MARIMO_HEALTHZ_PATH: str = "/marimo/healthz"
 MARIMO_HEALTHZ_TIMEOUT_S: float = 1.0
-MARIMO_EXPECTED_VERSION: str = "2.1.1"
+MARIMO_EXPECTED_VERSION: str = __version__
 
 SSH_TUNNEL_HARDENED_OPTIONS: tuple[str, ...] = (
     "-o",
@@ -534,7 +535,7 @@ class MultiSlotTunnelRegistry:
             return False, "MARIMO_OFFLINE"
 
         ver = payload.get("version")
-        if ver is not None and str(ver).strip() != MARIMO_EXPECTED_VERSION:
+        if ver is None or str(ver).strip() != MARIMO_EXPECTED_VERSION:
             return False, "MARIMO_VERSION_MISMATCH"
 
         notebooks = payload.get("notebooks")

@@ -1559,3 +1559,114 @@ async def test_r3_health_protection_loopback_proxy_header_and_revoked_cred_fail_
         assert r_admin.json().get("ok") is True
 
 
+@pytest.mark.asyncio
+async def test_logout_resolves_principal_and_closes_jti_connections(
+    tmp_path: Path, app_context_factory
+) -> None:
+    """POST /api/v1/auth/logout resolves principal & session_jti even though it is in CORE_PUBLIC_PATHS."""
+    from colab_easy2use.auth.middleware import CORE_PUBLIC_PATHS
+
+    assert "/api/v1/auth/logout" in CORE_PUBLIC_PATHS
+
+    plugin_file = tmp_path / "jti_logout_plugin.py"
+    plugin_file.write_text(
+        """
+from fastapi import Request, Response, WebSocket
+from colab_easy2use.auth.base import Principal
+
+
+class JtiLogoutPlugin:
+    mode = "plugin"
+    public_paths = ()
+    can_logout = True
+    sensitive_headers = ("x-mock-tok",)
+    sensitive_cookies = ("mock_sess",)
+
+    def __init__(self):
+        self.seen_principals = []
+
+    async def authenticate_http(self, request: Request):
+        tok = request.headers.get("x-mock-tok")
+        if tok == "valid":
+            return Principal(id="alice", roles=frozenset({"user"}), session_jti="jti_alice_1")
+        if tok == "inactive":
+            return Principal(id="bob", roles=frozenset({"user"}), session_jti="jti_bob_inactive")
+        if tok == "expired":
+            raise RuntimeError("token expired")
+        return None
+
+    async def is_principal_active(self, principal: Principal, request: Request) -> bool:
+        return principal.id != "bob"
+
+    async def authenticate_ws(self, websocket: WebSocket):
+        return None
+
+    async def logout(self, request: Request, response: Response):
+        self.seen_principals.append(getattr(request.state, "principal", None))
+        response.delete_cookie("mock_sess", path="/")
+        return {"ok": True, "session_revoked": True}
+
+
+def register_auth(app, state):
+    return JtiLogoutPlugin()
+""",
+        encoding="utf-8",
+    )
+
+    async with app_context_factory(
+        env_overrides={
+            "COLAB_AUTH_MODE": "plugin",
+            "COLAB_AUTH_PLUGIN": f"{plugin_file}:register_auth",
+        }
+    ) as ctx:
+        closed_events: list[tuple[str, int, str]] = []
+
+        async def _close_target(code: int, reason: str) -> None:
+            closed_events.append(("jti_alice_1", code, reason))
+
+        async def _close_other(code: int, reason: str) -> None:
+            closed_events.append(("jti_alice_other", code, reason))
+
+        hid_target = ctx.state.connections.register_sse("alice", _close_target, jti="jti_alice_1")
+        hid_other = ctx.state.connections.register_sse("alice", _close_other, jti="jti_alice_other")
+        assert ctx.state.connections.active_count == 2
+
+        # 1) Valid credential: resolves principal + session_jti, closes ONLY matching JTI connection
+        r_valid = await ctx.client.post("/api/v1/auth/logout", headers={"X-Mock-Tok": "valid"})
+        assert r_valid.status_code == 200
+        body = r_valid.json()
+        assert body["ok"] is True
+        assert body["session_revoked"] is True
+        assert body["revoked_jti"] == "jti_alice_1"
+        assert "mock_sess" in r_valid.headers.get("set-cookie", "")
+        seen_valid = ctx.state.auth_backend.seen_principals[0]
+        assert seen_valid is not None
+        assert seen_valid.id == "alice"
+        assert seen_valid.session_jti == "jti_alice_1"
+        assert closed_events == [("jti_alice_1", 4401, "Logged out")]
+        assert ctx.state.connections.active_count == 1
+
+        # 2) Inactive principal (is_principal_active=False): NOT attached to request.state.principal, still clears cookies
+        r_inactive = await ctx.client.post("/api/v1/auth/logout", headers={"X-Mock-Tok": "inactive"})
+        assert r_inactive.status_code == 200
+        assert "mock_sess" in r_inactive.headers.get("set-cookie", "")
+        assert ctx.state.auth_backend.seen_principals[1] is None
+
+        # 3) Expired/raising credential: logout still succeeds cleanly and clears cookies
+        r_expired = await ctx.client.post("/api/v1/auth/logout", headers={"X-Mock-Tok": "expired"})
+        assert r_expired.status_code == 200
+        assert "mock_sess" in r_expired.headers.get("set-cookie", "")
+        assert ctx.state.auth_backend.seen_principals[2] is None
+
+        # 4) Anonymous logout: still succeeds cleanly and clears cookies
+        r_anon = await ctx.client.post("/api/v1/auth/logout")
+        assert r_anon.status_code == 200
+        assert "mock_sess" in r_anon.headers.get("set-cookie", "")
+        assert ctx.state.auth_backend.seen_principals[3] is None
+
+        # Cleanup remaining handle
+        ctx.state.connections.unregister(hid_target)
+        ctx.state.connections.unregister(hid_other)
+
+
+

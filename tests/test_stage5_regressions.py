@@ -66,8 +66,53 @@ from colab_easy2use.services.usage_cache import UsageCache
 from colab_easy2use.state import ControllerLock, ControllerLockError
 
 
-def test_package_version_is_2_1_1() -> None:
-    assert colab_easy2use.__version__ == "2.1.1"
+def test_package_version_is_2_1_2() -> None:
+    assert colab_easy2use.__version__ == "2.1.2"
+
+
+def test_marimo_version_ssot_and_missing_version_rejected() -> None:
+    import importlib.util
+    import tomllib
+
+    from colab_easy2use.services.tunnels import (
+        MARIMO_EXPECTED_VERSION,
+        MultiSlotTunnelRegistry,
+    )
+
+    repo_root = Path(__file__).resolve().parents[1]
+    pyproject_ver = str(
+        tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+    ).strip()
+
+    spec = importlib.util.spec_from_file_location("marimo_asgi_ssot", repo_root / "notebooks" / "marimo_asgi.py")
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    assert pyproject_ver == colab_easy2use.__version__ == MARIMO_EXPECTED_VERSION == mod.MARIMO_LAB_VERSION
+
+    # Ensure _probe_marimo_healthz fails closed when version is missing
+    async def _check_missing_ver() -> tuple[bool, str | None]:
+        async def _handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            await reader.readuntil(b"\r\n\r\n")
+            body = json.dumps({"ok": True, "status": "ok", "notebooks": {"lora": "ready", "diffusion": "ready"}}).encode("utf-8")
+            resp = (
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode("ascii")
+                + body
+            )
+            writer.write(resp)
+            await writer.drain()
+            writer.close()
+
+        server = await asyncio.start_server(_handle, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        async with server:
+            return await MultiSlotTunnelRegistry._probe_marimo_healthz(port, timeout_s=1.0)
+
+    ok, err = asyncio.run(_check_missing_ver())
+    assert ok is False
+    assert err == "MARIMO_VERSION_MISMATCH"
 
 
 async def test_r2_p0_09_head_design_tokens_returns_200_with_etag_vary_cache_control(

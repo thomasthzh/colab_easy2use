@@ -13,7 +13,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 
 from .. import __version__
 from ..auth.authz import revoke_current_session, serialize_auth_user
-from ..auth.base import Principal, is_safe_relative_path
+from ..auth.base import AuthForbiddenError, Principal, is_safe_relative_path
 from ..auth.forward_auth import _extract_ip, _parse_trusted_proxies
 from ..auth.middleware import make_error_response
 from ..auth.token import TokenAuthBackend
@@ -344,13 +344,39 @@ async def auth_logout(request: Request, response: Response) -> Any:
     state = request.app.state.app_state
     backend = state.auth_backend
     response.headers["Cache-Control"] = "no-store"
+    principal = getattr(request.state, "principal", None)
+    if principal is None:
+        auth_http = getattr(backend, "authenticate_http", None)
+        if callable(auth_http):
+            try:
+                cand = auth_http(request)
+                resolved = await cand if inspect.isawaitable(cand) else cand
+                if isinstance(resolved, Principal):
+                    is_active = True
+                    active_fn = getattr(backend, "is_principal_active", None)
+                    if callable(active_fn):
+                        active_res = active_fn(resolved, request)
+                        is_active = bool(
+                            await active_res if inspect.isawaitable(active_res) else active_res
+                        )
+                    if is_active:
+                        principal = resolved
+                        request.state.principal = resolved
+            except AuthForbiddenError:
+                pass
+            except Exception as exc:
+                logger.warning(
+                    "Logout best-effort principal resolution failed (%s): %s",
+                    type(exc).__name__,
+                    exc or repr(exc),
+                )
     try:
         result = await revoke_current_session(
             backend,
             request,
             response,
             connections=getattr(state, "connections", None),
-            principal=getattr(request.state, "principal", None),
+            principal=principal,
         )
     except Exception:
         logger.exception("Auth backend logout failed")

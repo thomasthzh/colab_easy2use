@@ -20,6 +20,8 @@ import {
   createSseClient,
   HEARTBEAT_RECONNECT_MS,
   HEARTBEAT_SUSPECT_MS,
+  IDLE_SYNC_INTERVAL_MS,
+  IDLE_SYNC_RETRY_MS,
   replaceSseClient,
 } from '../async/sseClient';
 import { createSlideCommitGuard } from '../components/BottomSheet';
@@ -596,7 +598,7 @@ describe('FE-10 · StopOperation, Compile Ticket Race, Dataset Revision, SSE & L
     const pkgJson = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')) as { version: string };
 
     const staleTag = 'v2.' + '0';
-    expect(pkgJson.version).toBe('2.1.1');
+    expect(pkgJson.version).toBe('2.1.2');
     expect(tokensCss).toContain('v2.1');
     expect(primsCss).toContain('v2.1');
     expect(tokensCss).not.toContain(staleTag);
@@ -833,5 +835,127 @@ describe('FE-10 · StopOperation, Compile Ticket Race, Dataset Revision, SSE & L
     expect(html.indexOf('<script>')).toBeLessThan(html.indexOf('<link rel="stylesheet"'));
     expect(html.indexOf('/favicon-32.png')).toBeLessThan(html.indexOf('/favicon.svg'));
     expect(html).toContain('10000');
+  });
+
+  it('R3-7: SSE schedules 8s idle sync (< 10s warn), retries once after 4s on failure, clears on hidden/stop, preserves BP-OPS-MAJ-04', async () => {
+    expect(IDLE_SYNC_INTERVAL_MS).toBe(8_000);
+    expect(IDLE_SYNC_RETRY_MS).toBe(4_000);
+    vi.useFakeTimers();
+    const docListeners = new Map<string, Array<() => void>>();
+    const winListeners = new Map<string, Array<() => void>>();
+    const fakeDoc = {
+      visibilityState: 'visible' as DocumentVisibilityState,
+      addEventListener: (t: string, fn: () => void) => {
+        docListeners.set(t, [...(docListeners.get(t) ?? []), fn]);
+      },
+      removeEventListener: (t: string, fn: () => void) => {
+        docListeners.set(
+          t,
+          (docListeners.get(t) ?? []).filter((f) => f !== fn)
+        );
+      },
+    };
+    const fakeWin = {
+      addEventListener: (t: string, fn: () => void) => {
+        winListeners.set(t, [...(winListeners.get(t) ?? []), fn]);
+      },
+      removeEventListener: (t: string, fn: () => void) => {
+        winListeners.set(
+          t,
+          (winListeners.get(t) ?? []).filter((f) => f !== fn)
+        );
+      },
+    };
+    let lastEs: FakeEs | null = null;
+    class FakeEs {
+      onopen: (() => void) | null = null;
+      onmessage: ((e: { data: string }) => void) | null = null;
+      onerror: (() => void) | null = null;
+      listeners = new Map<string, Array<(e: { data: string }) => void>>();
+      constructor(public url: string) {
+        lastEs = this;
+      }
+      addEventListener(t: string, fn: (e: { data: string }) => void) {
+        this.listeners.set(t, [...(this.listeners.get(t) ?? []), fn]);
+      }
+      close() {}
+    }
+    const okResponse = () =>
+      new Response(
+        JSON.stringify({
+          bootstrapped: true,
+          event_epoch: 'ep-idle-1',
+          event_watermark: 1,
+          user: { id: 'u1', roles: ['user'], mode: 'token', capabilities: {} },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    const fetchSpy = vi.fn(async () => okResponse());
+    vi.stubGlobal('document', fakeDoc);
+    vi.stubGlobal('window', fakeWin);
+    vi.stubGlobal('EventSource', FakeEs);
+    vi.stubGlobal('fetch', fetchSpy);
+
+    try {
+      overviewCoordinator.resetForAuthTransition(10);
+      const client = createSseClient({ authEpoch: 10 });
+      client.start();
+      lastEs!.onopen?.();
+
+      // Bare heartbeat must NOT clear staleness or trigger fetch (BP-OPS-MAJ-04)
+      for (const fn of lastEs!.listeners.get('heartbeat') ?? []) {
+        fn({ data: JSON.stringify({ event_epoch: 'ep-idle-1', watermark: 0 }) });
+      }
+      expect(overviewCoordinator.getSnapshot().isStale).toBe(true);
+      expect(overviewCoordinator.getSnapshot().lastSuccessfulSyncAt).toBeNull();
+      expect(fetchSpy).toHaveBeenCalledTimes(0);
+
+      // Healthy idle tab over 60s (with 12s server heartbeats) NEVER flips isStale / age > 10s
+      for (let t = 0; t < 60_000; t += 2_000) {
+        await vi.advanceTimersByTimeAsync(2_000);
+        if ((t + 2_000) % 12_000 === 0) {
+          for (const fn of lastEs!.listeners.get('heartbeat') ?? []) {
+            fn({ data: JSON.stringify({ event_epoch: 'ep-idle-1', watermark: 1 }) });
+          }
+        }
+        const snap = overviewCoordinator.getSnapshot();
+        if (t + 2_000 >= IDLE_SYNC_INTERVAL_MS) {
+          expect(snap.isStale).toBe(false);
+          expect(snap.paidStartLockedByStaleness).toBe(false);
+          expect(Date.now() - (snap.lastSuccessfulSyncAt ?? 0)).toBeLessThanOrEqual(IDLE_SYNC_INTERVAL_MS);
+        }
+      }
+      const callsAfter60s = fetchSpy.mock.calls.length;
+      expect(callsAfter60s).toBe(7); // 8, 16, 24, 32, 40, 48, 56s
+
+      // Transient single failure at next 8s tick (t=64s) triggers a quick 4s retry at t=68s (well before 30s lock)
+      fetchSpy.mockRejectedValueOnce(new TypeError('transient network error'));
+      await vi.advanceTimersByTimeAsync(4_000); // t=64s (fails)
+      expect(fetchSpy).toHaveBeenCalledTimes(callsAfter60s + 1);
+      await vi.advanceTimersByTimeAsync(IDLE_SYNC_RETRY_MS); // t=68s (retries & succeeds)
+      expect(fetchSpy).toHaveBeenCalledTimes(callsAfter60s + 2);
+      expect(overviewCoordinator.getSnapshot().isStale).toBe(false);
+      expect(overviewCoordinator.getSnapshot().paidStartLockedByStaleness).toBe(false);
+
+      // Hiding tab pauses the idle sync & retry timers
+      fakeDoc.visibilityState = 'hidden';
+      for (const fn of docListeners.get('visibilitychange') ?? []) fn();
+      await vi.advanceTimersByTimeAsync(IDLE_SYNC_INTERVAL_MS * 3);
+      expect(fetchSpy).toHaveBeenCalledTimes(callsAfter60s + 2);
+
+      // Returning visible refreshes immediately and resumes the timer
+      fakeDoc.visibilityState = 'visible';
+      for (const fn of docListeners.get('visibilitychange') ?? []) fn();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(fetchSpy).toHaveBeenCalledTimes(callsAfter60s + 3);
+
+      // Stopping permanently disposes timer (zero leaks)
+      client.stop();
+      await vi.advanceTimersByTimeAsync(IDLE_SYNC_INTERVAL_MS * 3);
+      expect(fetchSpy).toHaveBeenCalledTimes(callsAfter60s + 3);
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
   });
 });

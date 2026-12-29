@@ -2,6 +2,18 @@
 
 All notable changes to `colab_easy2use` are documented in this file and grounded directly in git history.
 
+## [2.1.2] — Idle Stale-Lock Sync, Logout Principal Resolution, Admin Guard & Version SSOT
+
+### Reliability & Security
+- Scheduled a non-overlapping `8_000 ms` background HTTP `/api/v1/state` sync (with a single `4_000 ms` quick retry on transient failure) while SSE is open and `document.visibilityState === 'visible'` (cleared on close/unmount/hidden/auth-required and resumed on return), keeping `lastSuccessfulSyncAt` fresh inside `STALE_WARN_MS = 10_000` and `STALE_LOCK_PAID_START_MS = 30_000` without letting bare SSE heartbeats mutate staleness state (`BP-OPS-MAJ-04`).
+- Added a compact accessible stale/locked indicator + one-click **Sync Now** button in `AppHeader` whenever `isStale` or `paidStartLockedByStaleness` activates.
+- Resolved `request.state.principal` best-effort inside `POST /api/v1/auth/logout` via `backend.authenticate_http(request)` (suppressed on expired/invalid cookies so anonymous/expired logout still clears cookies cleanly) so auth plugins and active WS/SSE JTI teardown receive the real `principal` and `session_jti` despite `/api/v1/auth/logout` being in `CORE_PUBLIC_PATHS`.
+
+### UX Polish, Hygiene & Single-Source-of-Truth Versioning
+- Added a compact Admin-Only (`403`) notice card with a **Back to Cockpit** button when a non-admin visits `/admin` instead of rendering a blank `<main>`.
+- Derived `MARIMO_EXPECTED_VERSION` (`services/tunnels.py`) and `MARIMO_LAB_VERSION` (`notebooks/marimo_asgi.py`) from `colab_easy2use.__version__` as the single source of truth.
+- Removed personal GitHub URL reference from `README.md` for clean L2 hygiene.
+
 ## [2.1.1] — Live Reliability, Structured Logging, CI Determinism & Zero-Warning Suite
 
 ### Reliability & Diagnostics

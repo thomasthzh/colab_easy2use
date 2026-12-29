@@ -5,6 +5,7 @@ import {
   LogOut,
   Moon,
   OctagonAlert,
+  RefreshCw,
   Sun,
   Terminal,
 } from 'lucide-react';
@@ -19,12 +20,16 @@ interface AppHeaderProps {
   route: RoutePath;
   navItems: NavItemDef[];
   sseStatus: SseConnectionState;
+  isStale?: boolean;
+  paidStartLocked?: boolean;
+  syncing?: boolean;
   hasActiveGpu?: boolean;
   mockMode?: boolean | null;
   canStopAll: boolean;
   canLogout: boolean;
   logoutBusy: boolean;
   onNavigate: (path: RoutePath) => void;
+  onSyncNow?: () => void;
   onToggleTerminal: () => void;
   onOpenPalette: () => void;
   onToggleLang: () => void;
@@ -39,12 +44,16 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
   route,
   navItems,
   sseStatus,
+  isStale = false,
+  paidStartLocked = false,
+  syncing = false,
   hasActiveGpu = false,
   mockMode = false,
   canStopAll,
   canLogout,
   logoutBusy,
   onNavigate,
+  onSyncNow,
   onToggleTerminal,
   onOpenPalette,
   onToggleLang,
@@ -159,6 +168,34 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
       </div>
 
       <div className="flex items-center gap-1.5 shrink-0">
+        {(isStale || paidStartLocked) && onSyncNow && (
+          <button
+            type="button"
+            onClick={onSyncNow}
+            disabled={syncing}
+            aria-label={isZh ? '数据已过期，点击立即同步状态' : 'State is stale, click to sync now'}
+            title={isZh ? '状态已过期，点击立即同步' : 'State stale — click to sync now'}
+            data-testid="header-stale-sync-btn"
+            className="lab-btn lab-btn-sm text-xs shrink-0"
+            style={{
+              backgroundColor: paidStartLocked ? 'var(--sig-danger-soft)' : 'var(--sig-warn-soft)',
+              border: `1px solid ${paidStartLocked ? 'var(--sig-danger)' : 'var(--sig-warn)'}`,
+              color: paidStartLocked ? 'var(--ink-danger)' : 'var(--ink-warn)',
+            }}
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} aria-hidden="true" />
+            <span className="hidden sm:inline">
+              {paidStartLocked
+                ? isZh
+                  ? '已锁定·同步'
+                  : 'Locked · Sync'
+                : isZh
+                  ? '已过期·同步'
+                  : 'Stale · Sync'}
+            </span>
+          </button>
+        )}
+
         <button
           type="button"
           onClick={onToggleTerminal}
