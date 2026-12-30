@@ -817,6 +817,10 @@ class GpuStopAllRequest(StrictModel):
     reason: str | None = Field(default=None, max_length=128)
 
 
+class ReconcileAbsentRequest(StrictModel):
+    confirmed: bool = False
+
+
 class EmergencyLockClearRequest(StrictModel):
     expected_lock_revision: int = Field(..., ge=0)
     reason: str | None = Field(default=None, max_length=128)

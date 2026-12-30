@@ -83,6 +83,7 @@ class SessionService:
         self._key_lock_registry = KeyedLockRegistry()
         self._owner_policy_locks = KeyedLockRegistry()
         self._connections: ActiveConnectionRegistry | None = None
+        self._terminal_manager: Any | None = None
         self._usage_cache: UsageCache | None = None
         self._outbox_dispatcher: CoreOutboxDispatcher | None = None
         self._capacity_breaker = CapacityCircuitBreaker()
@@ -326,6 +327,9 @@ class SessionService:
 
     def bind_connections(self, connections: ActiveConnectionRegistry) -> None:
         self._connections = connections
+
+    def bind_terminal_manager(self, terminal_manager: Any) -> None:
+        self._terminal_manager = terminal_manager
 
     def bind_usage_cache(self, usage_cache: UsageCache) -> None:
         self._usage_cache = usage_cache
@@ -2214,6 +2218,9 @@ class SessionService:
             await self.tunnels.stop(
                 session_name=session["name"], session_id=session_id, owner=session_owner
             )
+            if self._terminal_manager is not None:
+                with contextlib.suppress(Exception):
+                    await self._terminal_manager.close_for_session(session_id)
             self.recipes.reset_gpu_recipes(session_id=session_id)
 
             # HARD INVARIANT (Round 9 P0-01 / P0-06 & P0-09):
@@ -2394,6 +2401,7 @@ class SessionService:
         stop_requested_at_ms: int | None = None,
     ) -> tuple[dict[str, Any] | None, float]:
         """C1 unified verified-stop finalizer inside BEGIN IMMEDIATE with split stop clocks, honest accrual & op reconciliation."""
+        result: tuple[dict[str, Any] | None, float]
         async with self.repos.db.transaction(immediate=True) as conn:
             latest = await self.repos.sessions.get(session_id, conn=conn)
             if latest is None:
@@ -2405,21 +2413,142 @@ class SessionService:
                     updated_at_ms=release_verified_at_ms,
                     conn=conn,
                 )
-                return latest, float(latest.get("cu_used_exact") or latest.get("cu_used") or 0.0)
-            final_cu, _delta, effective_ts = await self._accrue_session_until(
-                latest, end_ts=release_verified_at_ms, source="session_stop", conn=conn
+                result = (
+                    latest,
+                    float(latest.get("cu_used_exact") or latest.get("cu_used") or 0.0),
+                )
+            else:
+                final_cu, _delta, effective_ts = await self._accrue_session_until(
+                    latest, end_ts=release_verified_at_ms, source="session_stop", conn=conn
+                )
+                stopped = await self.repos.sessions.update(
+                    session_id,
+                    {
+                        "status": "STOPPED",
+                        "allocation_phase": "VERIFIED_ABSENT",
+                        "stopped_at": effective_ts,
+                        "stop_decided_at_ms": latest.get("stop_decided_at_ms") or stop_decided_at_ms or effective_ts,
+                        "stop_requested_at_ms": latest.get("stop_requested_at_ms") or stop_requested_at_ms or effective_ts,
+                        "release_verified_at_ms": effective_ts,
+                        "last_accounted_at": effective_ts,
+                        "cu_used": final_cu,
+                        "gpu_util": None,
+                        "vram_used_mb": None,
+                        "temp_c": None,
+                        "power_w": None,
+                        "last_probe_at": None,
+                        "idle_since": None,
+                        "drain_owned": False,
+                        "stop_reason": reason,
+                        "error": None,
+                    },
+                    conn=conn,
+                )
+                await self.repos.operations.reconcile_session_verified_stopped(
+                    session_id,
+                    provider_scope=self.provider_scope,
+                    updated_at_ms=effective_ts,
+                    conn=conn,
+                )
+                result = (stopped, final_cu)
+        if self._terminal_manager is not None:
+            with contextlib.suppress(Exception):
+                await self._terminal_manager.close_for_session(session_id)
+        return result
+
+    async def reconcile_unidentified_absent(
+        self,
+        session_id: str,
+        *,
+        expected_owner: str | None = None,
+        confirmed: bool = False,
+    ) -> dict[str, Any]:
+        """Manually reconcile an unidentified CLEANUP_PENDING session after live inventory proves absence."""
+        if not confirmed:
+            raise ConfigError(
+                "Manual reconciliation requires explicit confirmation (confirmed=true).",
+                status_code=400,
             )
-            stopped = await self.repos.sessions.update(
-                session_id,
-                {
+
+        existing = await self.repos.sessions.get(session_id)
+        if existing is None or existing.get("provider_scope") != self.provider_scope:
+            raise NotFoundError(f"Session '{session_id}' not found.")
+        if expected_owner is not None and existing.get("owner") != expected_owner:
+            raise ProviderError(
+                "You do not have permission to reconcile this GPU session.",
+                code="forbidden",
+                status_code=403,
+            )
+        if existing.get("status") != "CLEANUP_PENDING" or existing.get("provider_id"):
+            raise ProviderError(
+                "Only unidentified CLEANUP_PENDING sessions without a provider_id can be reconciled absent.",
+                code="invalid_state",
+                status_code=409,
+            )
+
+        async with self._session_lock_registry.lock(session_id):
+            fresh = await self.repos.sessions.get(session_id)
+            if fresh is None or fresh.get("provider_scope") != self.provider_scope:
+                raise NotFoundError(f"Session '{session_id}' not found.")
+            if expected_owner is not None and fresh.get("owner") != expected_owner:
+                raise ProviderError(
+                    "You do not have permission to reconcile this GPU session.",
+                    code="forbidden",
+                    status_code=403,
+                )
+            if fresh.get("status") != "CLEANUP_PENDING" or fresh.get("provider_id"):
+                raise ProviderError(
+                    "Only unidentified CLEANUP_PENDING sessions without a provider_id can be reconciled absent.",
+                    code="invalid_state",
+                    status_code=409,
+                )
+
+            live_runtimes = await self.provider.list_runtimes()
+            active_rows = await self.repos.sessions.list_active(
+                provider_scope=self.provider_scope,
+                include_external=True,
+            )
+            tracked_pids = {
+                str(r["provider_id"])
+                for r in active_rows
+                if r.get("id") != session_id and r.get("provider_id")
+            }
+            target_name = str(fresh.get("name") or "")
+            for rt in live_runtimes:
+                if rt.provider_id not in tracked_pids or (target_name and rt.name == target_name):
+                    raise ProviderError(
+                        "Active untracked or matching runtime still present in provider inventory",
+                        code="untracked_runtime_present",
+                        status_code=409,
+                        details={"provider_id": rt.provider_id, "name": rt.name},
+                    )
+
+            ts = now_ms()
+            async with self.repos.db.transaction(immediate=True) as conn:
+                current = await self.repos.sessions.get(session_id, conn=conn)
+                if current is None or current.get("provider_scope") != self.provider_scope:
+                    raise NotFoundError(f"Session '{session_id}' not found.")
+                if expected_owner is not None and current.get("owner") != expected_owner:
+                    raise ProviderError(
+                        "You do not have permission to reconcile this GPU session.",
+                        code="forbidden",
+                        status_code=403,
+                    )
+                if current.get("status") != "CLEANUP_PENDING" or current.get("provider_id"):
+                    raise ProviderError(
+                        "Only unidentified CLEANUP_PENDING sessions without a provider_id can be reconciled absent.",
+                        code="invalid_state",
+                        status_code=409,
+                    )
+
+                updates: dict[str, Any] = {
                     "status": "STOPPED",
                     "allocation_phase": "VERIFIED_ABSENT",
-                    "stopped_at": effective_ts,
-                    "stop_decided_at_ms": latest.get("stop_decided_at_ms") or stop_decided_at_ms or effective_ts,
-                    "stop_requested_at_ms": latest.get("stop_requested_at_ms") or stop_requested_at_ms or effective_ts,
-                    "release_verified_at_ms": effective_ts,
-                    "last_accounted_at": effective_ts,
-                    "cu_used": final_cu,
+                    "stopped_at": ts,
+                    "release_verified_at_ms": ts,
+                    "last_accounted_at": ts,
+                    "stop_reason": "manual_reconcile_verified_absent",
+                    "error": None,
                     "gpu_util": None,
                     "vram_used_mb": None,
                     "temp_c": None,
@@ -2427,18 +2556,40 @@ class SessionService:
                     "last_probe_at": None,
                     "idle_since": None,
                     "drain_owned": False,
-                    "stop_reason": reason,
-                    "error": None,
-                },
-                conn=conn,
-            )
-            await self.repos.operations.reconcile_session_verified_stopped(
-                session_id,
-                provider_scope=self.provider_scope,
-                updated_at_ms=effective_ts,
-                conn=conn,
-            )
-            return stopped, final_cu
+                }
+                if current.get("started_at") is None and current.get("cu_used") is None:
+                    updates["cu_used"] = 0.0
+
+                stopped = await self.repos.sessions.update(
+                    session_id,
+                    updates,
+                    conn=conn,
+                )
+                await self.repos.operations.reconcile_session_verified_stopped(
+                    session_id,
+                    provider_scope=self.provider_scope,
+                    updated_at_ms=ts,
+                    conn=conn,
+                )
+
+        if self._terminal_manager is not None:
+            with contextlib.suppress(Exception):
+                await self._terminal_manager.close_for_session(session_id)
+        self.telemetry.clear_session(session_id)
+        self.watchdog.clear_session(session_id)
+        if self._usage_cache is not None:
+            self._usage_cache.invalidate()
+
+        session_owner = str(fresh.get("owner") or "local")
+        await self.events.publish(
+            level="info",
+            event_type="session.reconciled_absent",
+            entity_id=session_id,
+            owner=session_owner,
+            message=f"Unidentified CLEANUP_PENDING session '{fresh['name']}' reconciled absent after live inventory check.",
+            payload={"session_id": session_id, "reason": "manual_reconcile_verified_absent"},
+        )
+        return {"ok": True, "session": stopped}
 
     async def request_stop_async(
         self,

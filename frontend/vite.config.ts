@@ -190,7 +190,16 @@ function precompressStaticAssets(): Plugin {
   };
 }
 
-export default defineConfig({
+export default defineConfig(async () => {
+  const [fs, urlMod] = await Promise.all([
+    loadBuiltin<NodeFs>('node:fs'),
+    loadBuiltin<{ fileURLToPath(u: string): string }>('node:url'),
+  ]);
+  const pkgPath = urlMod.fileURLToPath(new URL('./package.json', import.meta.url).href);
+  const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { version: string };
+
+  return {
+  define: { __APP_VERSION__: JSON.stringify(pkg.version) },
   plugins: [react(), tailwindcss(), precompressStaticAssets()],
   build: {
     outDir: '../backend/colab_easy2use/static_dist',
@@ -200,7 +209,7 @@ export default defineConfig({
     target: 'es2022',
     rollupOptions: {
       output: {
-        manualChunks(id) {
+        manualChunks(id: string) {
           const normalized = id.replace(/\\/g, '/');
           if (
             normalized.includes('/node_modules/react/') ||
@@ -237,7 +246,9 @@ export default defineConfig({
       '/api': {
         target: 'http://127.0.0.1:8000',
         changeOrigin: true,
+        ws: true,
       },
     },
   },
+  };
 });

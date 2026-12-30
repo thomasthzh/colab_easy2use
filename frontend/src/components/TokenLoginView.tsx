@@ -227,7 +227,7 @@ export const TokenLoginView: React.FC<TokenLoginViewProps> = ({
       </main>
 
       <footer className="text-center text-xs text-lab-muted py-2 lab-mono">
-        colab_easy2use v2.1 · Zero-CDN Local SPA
+        colab_easy2use v{__APP_VERSION__} · Zero-CDN Local SPA
       </footer>
     </div>
   );

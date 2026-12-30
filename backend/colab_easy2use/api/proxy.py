@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import os
+import re
 import time
 from dataclasses import dataclass
 from typing import Any, Callable
@@ -13,6 +14,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
 from ..auth.base import Principal
 from ..auth.middleware import authenticate_websocket, make_error_response
+from .health import _is_trusted_proxy_peer
 from ..proxy.http import (
     ProxyTarget,
     ProxyTransportManager,
@@ -30,6 +32,7 @@ from ..proxy.websocket import (
 router = APIRouter(tags=["proxy"])
 
 HTTP_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
+_SAFE_SESSION_COOKIE_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 _HTTP_ACTIVITY_COALESCE_S: float = 2.0  # <= 0.5 writes/s/session
 _last_http_activity: dict[str, float] = {}
 
@@ -282,6 +285,33 @@ def _resolve_request_transport(request: Request, binding: TunnelBinding | None) 
     return None
 
 
+def _is_secure_cookie_request(
+    request: Request,
+    trusted_proxies: tuple[str, ...],
+) -> bool:
+    is_prod = os.environ.get("COLAB_ENV", "").strip().lower() in {"prod", "production"}
+    allow_insecure = os.environ.get("COLAB_ALLOW_INSECURE_COOKIES", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+    if is_prod and not allow_insecure:
+        return True
+    cookie_secure_env = os.environ.get("COLAB_COOKIE_SECURE", "").strip().lower()
+    if cookie_secure_env in {"1", "true", "yes", "on"}:
+        return True
+    if cookie_secure_env in {"0", "false", "no", "off"}:
+        return False
+    if request.url.scheme == "https":
+        return True
+    if _is_trusted_proxy_peer(request, trusted_proxies):
+        xfp = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+        if xfp == "https":
+            return True
+    return False
+
+
 async def _handle_http_proxy(tool: str, subpath: str, request: Request):
     app_state = request.app.state.app_state
     request_id = getattr(request.state, "request_id", "") or ""
@@ -330,22 +360,77 @@ async def _handle_http_proxy(tool: str, subpath: str, request: Request):
     bound_session_id: str | None = None
     binding: TunnelBinding | None = None
     target = base_target
+    set_tool_session_cookie = False
+    clear_stale_cookie = False
+    cookie_name = f"colab_tool_sid_{tool}"
+    trusted_proxies = getattr(app_state.config, "trusted_proxies", ("127.0.0.1/32", "::1/128"))
 
     if base_target.requires_gpu:
         principal = getattr(request.state, "principal", None)
         resolved_principal = principal if isinstance(principal, Principal) else None
-        req_session_id = request.query_params.get("session_id") or request.headers.get("x-colab-session-id")
+        explicit_qs_session_id = request.query_params.get("session_id")
+        explicit_hdr_session_id = request.headers.get("x-colab-session-id")
+        cookie_sid = request.cookies.get(cookie_name)
+        req_session_id = explicit_qs_session_id or explicit_hdr_session_id or cookie_sid
         binding, allowed = await resolve_tunnel_binding(
             app_state,
             resolved_principal,
             session_id=req_session_id,
         )
+        if (
+            binding is None
+            and not explicit_qs_session_id
+            and not explicit_hdr_session_id
+            and cookie_sid
+        ):
+            tunnels = getattr(app_state, "tunnels", None)
+            repos = getattr(app_state, "repos", None)
+            get_binding_fn = getattr(tunnels, "get_binding", None) if tunnels is not None else None
+            if callable(get_binding_fn) and get_binding_fn(cookie_sid) is None:
+                auth_mode = getattr(getattr(app_state, "config", None), "auth_mode", None)
+                is_admin = (resolved_principal is None and auth_mode == "none") or (
+                    resolved_principal is not None and resolved_principal.is_admin()
+                )
+                can_clear_stale = False
+                if is_admin:
+                    can_clear_stale = True
+                elif resolved_principal is not None and repos is not None:
+                    stale_sess = await repos.sessions.get(cookie_sid)
+                    if stale_sess is not None:
+                        stale_owner = str(stale_sess.get("owner") or "")
+                        if (
+                            stale_owner == resolved_principal.id
+                            and stale_sess.get("status") != "RUNNING"
+                        ):
+                            can_clear_stale = True
+                if can_clear_stale:
+                    clear_stale_cookie = True
+                    binding, allowed = await resolve_tunnel_binding(
+                        app_state,
+                        resolved_principal,
+                        session_id=None,
+                    )
+
+        def _apply_cookie_ops(resp: Any) -> Any:
+            if clear_stale_cookie and hasattr(resp, "delete_cookie"):
+                is_sec = _is_secure_cookie_request(request, trusted_proxies)
+                resp.delete_cookie(
+                    key=cookie_name,
+                    path=f"/{tool}",
+                    httponly=True,
+                    samesite="lax",
+                    secure=is_sec,
+                )
+            return resp
+
         if not allowed:
-            return make_error_response(
-                status_code=403,
-                code="forbidden",
-                message="You do not own the active GPU tunnel session serving this tool",
-                request_id=request_id,
+            return _apply_cookie_ops(
+                make_error_response(
+                    status_code=403,
+                    code="forbidden",
+                    message="You do not own the active GPU tunnel session serving this tool",
+                    request_id=request_id,
+                )
             )
         # BE-02 (P0-03): NEVER fall back to static loopback ports when requires_gpu==True and binding is None (even for admin)!
         if binding is None:
@@ -357,26 +442,32 @@ async def _handle_http_proxy(tool: str, subpath: str, request: Request):
             if request_id:
                 headers["X-Request-ID"] = request_id
             if "application/json" in accept and "text/html" not in accept:
-                return JSONResponse(
-                    status_code=503,
-                    headers=headers,
-                    content={
-                        "error": {
-                            "code": "tunnel_not_ready",
-                            "message": f"No active GPU tunnel is bound for {base_target.label}",
-                            "details": {"tool": base_target.key},
+                return _apply_cookie_ops(
+                    JSONResponse(
+                        status_code=503,
+                        headers=headers,
+                        content={
+                            "error": {
+                                "code": "tunnel_not_ready",
+                                "message": f"No active GPU tunnel is bound for {base_target.label}",
+                                "details": {"tool": base_target.key},
+                            },
+                            "request_id": request_id,
                         },
-                        "request_id": request_id,
-                    },
+                    )
                 )
             theme_cookie = (request.cookies.get("colab_theme") or "").strip().lower()
             theme = "dark" if theme_cookie == "dark" else "light"
             lang_cookie = (request.cookies.get("colab_lang") or "en").strip().lower()
-            return HTMLResponse(
-                content=render_offline_html(base_target, theme=theme, lang=lang_cookie, status_code=503),
-                status_code=503,
-                headers=headers,
+            return _apply_cookie_ops(
+                HTMLResponse(
+                    content=render_offline_html(base_target, theme=theme, lang=lang_cookie, status_code=503),
+                    status_code=503,
+                    headers=headers,
+                )
             )
+        if explicit_qs_session_id and _SAFE_SESSION_COOKIE_RE.match(binding.session_id):
+            set_tool_session_cookie = True
         verify_binding = _make_tunnel_binding_verifier(app_state, binding)
         bound_session_id = binding.session_id
         target = _get_target(app_state, tool, binding=binding) or base_target
@@ -392,7 +483,7 @@ async def _handle_http_proxy(tool: str, subpath: str, request: Request):
         on_activity_cb = _on_http_stream_activity
 
     transport = _resolve_request_transport(request, binding)
-    return await proxy_http_request(
+    response = await proxy_http_request(
         request,
         target,
         subpath,
@@ -403,6 +494,26 @@ async def _handle_http_proxy(tool: str, subpath: str, request: Request):
         sanitized_subpath=sanitized,
         request_id=request_id,
     )
+    if set_tool_session_cookie and binding is not None and hasattr(response, "set_cookie"):
+        is_secure = _is_secure_cookie_request(request, trusted_proxies)
+        response.set_cookie(
+            key=cookie_name,
+            value=binding.session_id,
+            httponly=True,
+            samesite="lax",
+            path=f"/{tool}",
+            secure=is_secure,
+        )
+    elif clear_stale_cookie and hasattr(response, "delete_cookie"):
+        is_secure = _is_secure_cookie_request(request, trusted_proxies)
+        response.delete_cookie(
+            key=cookie_name,
+            path=f"/{tool}",
+            httponly=True,
+            samesite="lax",
+            secure=is_secure,
+        )
+    return response
 
 
 async def _handle_ws_proxy(tool: str, subpath: str, websocket: WebSocket) -> None:
@@ -448,7 +559,10 @@ async def _handle_ws_proxy(tool: str, subpath: str, websocket: WebSocket) -> Non
         ):
             await websocket.close(code=4403, reason="Forbidden origin")
             return
-        req_session_id = websocket.query_params.get("session_id")
+        req_session_id = (
+            websocket.query_params.get("session_id")
+            or websocket.cookies.get(f"colab_tool_sid_{tool}")
+        )
         binding, allowed = await resolve_tunnel_binding(
             app_state,
             principal,

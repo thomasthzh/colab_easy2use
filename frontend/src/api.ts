@@ -551,26 +551,26 @@ export function normalizeOverviewState(raw: unknown, authoritative = true): Over
       })
     : [];
 
-  const tRaw = (r.tunnel && typeof r.tunnel === 'object' ? r.tunnel : {}) as Record<string, unknown>;
-  const portsRaw = (tRaw.ports && typeof tRaw.ports === 'object' ? tRaw.ports : {}) as Record<
-    string,
-    unknown
-  >;
-  const tunnel = {
-    alive: Boolean(tRaw.alive),
-    session: tRaw.session ? String(tRaw.session) : null,
-    session_id: tRaw.session_id ? String(tRaw.session_id) : null,
-    generation: asNullableNumber(tRaw.generation) ?? undefined,
-    degraded: Boolean(tRaw.degraded),
-    ports: {
-      marimo: Boolean(portsRaw.marimo),
-      llama: Boolean(portsRaw.llama),
-      comfy: Boolean(portsRaw.comfy),
-      webui: Boolean(portsRaw.webui),
-      files: Boolean(portsRaw.files),
-      tb: Boolean(portsRaw.tb),
-    },
+  const normTunnel = (raw: unknown) => {
+    const t = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+    const p = (t.ports && typeof t.ports === 'object' ? t.ports : {}) as Record<string, unknown>;
+    return {
+      alive: Boolean(t.alive),
+      session: t.session ? String(t.session) : null,
+      session_id: t.session_id ? String(t.session_id) : null,
+      generation: asNullableNumber(t.generation) ?? undefined,
+      degraded: Boolean(t.degraded),
+      ports: {
+        marimo: Boolean(p.marimo),
+        llama: Boolean(p.llama),
+        comfy: Boolean(p.comfy),
+        webui: Boolean(p.webui),
+        files: Boolean(p.files),
+        tb: Boolean(p.tb),
+      },
+    };
   };
+  const tunnel = normTunnel(r.tunnel);
 
   const wRaw = (r.watchdog && typeof r.watchdog === 'object' ? r.watchdog : {}) as Record<
     string,
@@ -617,13 +617,32 @@ export function normalizeOverviewState(raw: unknown, authoritative = true): Over
     String(r.deployment_role ?? 'active') === 'preview' ? 'preview' : 'active';
   const canStopAll = user.capabilities?.stop_all_gpu === true;
 
+  const active_sessions = Array.isArray(r.active_sessions)
+    ? r.active_sessions.map((item) => normalizeSession(item)).filter((s): s is SessionRecord => s !== null)
+    : undefined;
+  const tunnels_by_session =
+    r.tunnels_by_session && typeof r.tunnels_by_session === 'object' && !Array.isArray(r.tunnels_by_session)
+      ? Object.fromEntries(
+          Object.entries(r.tunnels_by_session as Record<string, unknown>).map(([k, v]) => [k, normTunnel(v)])
+        )
+      : undefined;
+  const slot_status =
+    r.slot_status && typeof r.slot_status === 'object' && !Array.isArray(r.slot_status)
+      ? (r.slot_status as OverviewState['slot_status'])
+      : typeof r.slot_status === 'string'
+        ? r.slot_status
+        : null;
+
   return {
     bootstrapped: authoritative,
+    ...(typeof r.version === 'string' ? { version: r.version } : {}),
     instance_id: authoritative && r.instance_id ? String(r.instance_id) : null,
     event_watermark,
     event_epoch,
     stop_buffer_seconds: asNullableNumber(r.stop_buffer_seconds) ?? undefined,
-    slot_status: typeof r.slot_status === 'string' ? r.slot_status : null,
+    slot_status,
+    ...(active_sessions !== undefined ? { active_sessions } : {}),
+    ...(tunnels_by_session !== undefined ? { tunnels_by_session } : {}),
     ...(canStopAll && typeof r.emergency_stop_locked === 'boolean'
       ? { emergency_stop_locked: r.emergency_stop_locked }
       : {}),

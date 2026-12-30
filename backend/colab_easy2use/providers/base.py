@@ -493,3 +493,50 @@ class ColabProvider(Protocol):
     ) -> list[str] | None:
         """Return command argv for launching SSH local port forwards, or None in mock mode."""
         ...
+
+
+@runtime_checkable
+class ColabFileProvider(Protocol):
+    """Optional file-management protocol implemented by CliColabProvider and MockColabProvider."""
+
+    async def list_files(
+        self,
+        provider_id: str,
+        path: str = "/content",
+        *,
+        name: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """List entries in a remote directory strictly under /content."""
+        ...
+
+    async def upload_file(
+        self,
+        provider_id: str,
+        local_path: Any,
+        remote_path: str,
+        *,
+        name: str | None = None,
+    ) -> None:
+        """Upload a local file to a remote runtime path."""
+        ...
+
+    async def download_file(
+        self,
+        provider_id: str,
+        remote_path: str,
+        local_path: Any,
+        *,
+        name: str | None = None,
+    ) -> bytes | None:
+        """Download a remote runtime file to local disk and return bytes."""
+        ...
+
+    async def delete_file(
+        self,
+        provider_id: str,
+        remote_path: str,
+        *,
+        name: str | None = None,
+    ) -> None:
+        """Delete a remote file strictly under /content (never / or /content)."""
+        ...

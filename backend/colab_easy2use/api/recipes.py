@@ -30,21 +30,46 @@ def _is_admin(principal: Principal | None, state: Any | None = None) -> bool:
 async def list_recipes(
     request: Request,
     gpu: str | None = Query(default=None),
+    session_id: str | None = Query(default=None),
 ) -> Any:
     state = request.app.state.app_state
     principal = _principal(request)
+    request_id = getattr(request.state, "request_id", "") or ""
     if principal is None and not _is_admin(principal, state):
         return make_error_response(
             status_code=401,
             code="unauthenticated",
             message="Authentication required",
-            request_id=getattr(request.state, "request_id", "") or "",
+            request_id=request_id,
         )
-    running = await state.repos.sessions.list_running()
-    if not _is_admin(principal, state):
-        assert principal is not None
-        running = [s for s in running if s.get("owner") == principal.id]
-    active_session = running[0] if running else None
+    active_session: dict[str, Any] | None = None
+    if session_id is not None:
+        bound = await state.repos.sessions.get(session_id)
+        if bound is None:
+            return make_error_response(
+                status_code=404,
+                code="not_found",
+                message=f"GPU session '{session_id}' not found.",
+                request_id=request_id,
+                details={"session_id": session_id},
+            )
+        if not _is_admin(principal, state):
+            assert principal is not None
+            if bound.get("owner") != principal.id:
+                return make_error_response(
+                    status_code=403,
+                    code="forbidden",
+                    message="You do not have permission to inspect recipes for this GPU session",
+                    request_id=request_id,
+                )
+        if bound.get("status") == "RUNNING" and not bound.get("external_unmanaged"):
+            active_session = bound
+    else:
+        running = await state.repos.sessions.list_running()
+        if not _is_admin(principal, state):
+            assert principal is not None
+            running = [s for s in running if s.get("owner") == principal.id]
+        active_session = running[0] if running else None
     items = state.recipes.list_recipes(gpu=gpu, active_session=active_session)
     return {"items": items}
 

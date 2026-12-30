@@ -5,6 +5,7 @@ from typing import Any
 
 from fastapi import APIRouter, Query, Request
 
+from .. import __version__
 from ..auth.authz import serialize_auth_user, strip_non_admin_state
 from ..auth.base import Principal
 from ..config import DEFAULT_STOP_BUFFER_SECONDS
@@ -113,6 +114,7 @@ async def get_state(
 
     snapshot = {
         **snapshot,
+        "version": __version__,
         "event_watermark": await state.events.get_watermark(),
         "event_epoch": event_epoch_str,
         "stop_buffer_seconds": stop_buf_s,
@@ -200,14 +202,22 @@ async def get_state(
             else ""
         )
 
+        owned_tunnels_by_session: dict[str, Any] = {
+            str(s["id"]): state.tunnels.get_status(session_id=str(s["id"]))
+            for s in managed_active_owned
+            if s.get("id")
+        }
+
         snapshot = {
             **snapshot,
             "busy": scoped_busy,
             "busy_action": scoped_busy_action,
             "active_session": active_session,
+            "active_sessions": managed_active_owned,
             "sessions": owned_sessions,
             "telemetry_history": telemetry_history,
             "tunnel": scoped_tunnel,
+            "tunnels_by_session": owned_tunnels_by_session,
             "queue": scoped_queue,
             "recipes": state.recipes.list_recipes(active_session=active_session),
             "logs": filtered_logs,
@@ -222,6 +232,12 @@ async def get_state(
         for _lock_k in ("emergency_stop_locked", "drain_verified", "lock_revision"):
             snapshot.pop(_lock_k, None)
     else:
+        snapshot["active_sessions"] = active_managed_all
+        snapshot["tunnels_by_session"] = {
+            str(s["id"]): state.tunnels.get_status(session_id=str(s["id"]))
+            for s in active_managed_all
+            if s.get("id")
+        }
         snapshot["quota"] = personal_quota
 
     return snapshot

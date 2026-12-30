@@ -352,13 +352,48 @@ export interface EventLogItem {
   payload?: Record<string, unknown> | null;
 }
 
+export interface SlotStatus {
+  max_concurrent_sessions: number;
+  active_count: number;
+  available_slots: number;
+  occupied_by_self: boolean;
+  occupied_by_other: boolean;
+  at_capacity: boolean;
+}
+
+export interface SshInfo {
+  session_id: string;
+  session_name?: string;
+  host?: string;
+  port?: number;
+  user?: string;
+  bastion_host?: string | null;
+  proxy_host?: string | null;
+  host_alias?: string;
+  ssh_command: string;
+  ssh_config: string;
+  vscode_uri?: string | null;
+  tunnel_alive?: boolean;
+  mock_mode?: boolean;
+  note?: string | null;
+}
+
+export interface RemoteFileItem {
+  name: string;
+  path: string;
+  is_dir: boolean;
+  size: number;
+  mtime?: number | null;
+}
+
 export interface OverviewState {
   bootstrapped: boolean;
+  version?: string;
   instance_id: string | null;
   event_watermark?: number;
   event_epoch?: string | null;
   stop_buffer_seconds?: number;
-  slot_status?: string | null;
+  slot_status?: SlotStatus | string | null;
   /** Admin-only persistent Emergency Stop-All lock fields (omitted for non-admins). */
   emergency_stop_locked?: boolean;
   drain_verified?: boolean;
@@ -372,11 +407,13 @@ export interface OverviewState {
   busy_action: string;
   usage: UsageSummary;
   active_session: SessionRecord | null;
+  active_sessions?: SessionRecord[];
   sessions: SessionRecord[];
   accelerators: AcceleratorSpec[];
   juicer: JuicerOutcome | null;
   telemetry_history: TelemetrySample[];
   tunnel: TunnelStatus;
+  tunnels_by_session?: Record<string, TunnelStatus>;
   watchdog: WatchdogStatus;
   queue: QueueSummary;
   recipes: RecipeItem[];

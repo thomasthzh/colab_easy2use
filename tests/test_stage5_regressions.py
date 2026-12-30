@@ -66,8 +66,8 @@ from colab_easy2use.services.usage_cache import UsageCache
 from colab_easy2use.state import ControllerLock, ControllerLockError
 
 
-def test_package_version_is_2_1_2() -> None:
-    assert colab_easy2use.__version__ == "2.1.2"
+def test_package_version_is_2_2_0() -> None:
+    assert colab_easy2use.__version__ == "2.2.0"
 
 
 def test_marimo_version_ssot_and_missing_version_rejected() -> None:

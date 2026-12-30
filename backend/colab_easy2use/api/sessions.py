@@ -13,7 +13,7 @@ from ..auth.base import MICRO_CU_SCALE, AuthForbiddenError, Principal, cu_to_mic
 from ..auth.middleware import make_error_response
 from ..config import GPU_BY_ID
 from ..observability.redact import redact_sensitive
-from ..providers.base import ConfigError, NotFoundError
+from ..providers.base import ConfigError, NotFoundError, ProviderError
 from ..services.allocation_policy import compute_launch_quote
 from .operations import serialize_stop_operation
 from .quotas import build_personal_quota_summary
@@ -25,6 +25,7 @@ from .schemas import (
     GpuStopRequest,
     LaunchQuote,
     LaunchQuoteRequest,
+    ReconcileAbsentRequest,
     TunnelRestartRequest,
 )
 
@@ -964,6 +965,61 @@ async def get_telemetry(
         "samples": state.telemetry.get_history(target_session_id, limit=limit),
         "latest": state.telemetry.get_latest(target_session_id),
     }
+
+
+@router.post("/sessions/{session_id}/reconcile-absent")
+async def reconcile_session_absent(
+    session_id: str,
+    payload: ReconcileAbsentRequest,
+    request: Request,
+) -> Any:
+    """Manually reconcile an unidentified CLEANUP_PENDING session after live provider inventory proves absence."""
+    state = request.app.state.app_state
+    principal = _principal(request)
+    req_id = _request_id(request)
+    if principal is None and not _is_admin(principal, state):
+        return make_error_response(
+            status_code=401,
+            code="unauthenticated",
+            message="Authentication required",
+            request_id=req_id,
+        )
+    if not payload.confirmed:
+        return make_error_response(
+            status_code=400,
+            code="confirmation_required",
+            message="Manual reconciliation requires explicit confirmation (confirmed=true).",
+            request_id=req_id,
+        )
+    expected_owner = _expected_owner_arg(principal, state)
+    try:
+        return await state.sessions.reconcile_unidentified_absent(
+            session_id,
+            expected_owner=expected_owner,
+            confirmed=payload.confirmed,
+        )
+    except NotFoundError as exc:
+        return make_error_response(
+            status_code=404,
+            code=exc.code,
+            message=exc.message,
+            request_id=req_id,
+        )
+    except ConfigError as exc:
+        return make_error_response(
+            status_code=400,
+            code=exc.code,
+            message=exc.message,
+            request_id=req_id,
+        )
+    except ProviderError as exc:
+        return make_error_response(
+            status_code=exc.status_code,
+            code=exc.code,
+            message=exc.message,
+            request_id=req_id,
+            details=exc.details,
+        )
 
 
 @router.post("/sessions/{session_id}/tunnel/reconnect")

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import secrets
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -268,6 +269,48 @@ def validate_session_secret(
     return secrets.token_hex(32)
 
 
+_SSH_TOKEN_RE: re.Pattern[str] = re.compile(r"^[A-Za-z0-9._:/@+-]+$")
+_SSH_BASTION_HOST_RE: re.Pattern[str] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@-]{0,127}$")
+
+
+def validate_ssh_option_token(raw: str | None, *, name: str) -> str | None:
+    """Validate optional CLI binary / SSH option strings against injection chars."""
+    if raw is None or raw == "":
+        return None
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        raise ValueError(f"Invalid {name}: control characters or newlines are not permitted")
+    if any(ch.isspace() for ch in raw):
+        raise ValueError(f"Invalid {name}={raw!r}: whitespace is not permitted")
+    if "%" in raw:
+        raise ValueError(f"Invalid {name}={raw!r}: '%' is not permitted")
+    if raw.startswith("-"):
+        raise ValueError(f"Invalid {name}={raw!r}: leading '-' is not permitted")
+    if not _SSH_TOKEN_RE.match(raw):
+        raise ValueError(
+            f"Invalid {name}={raw!r}: contains disallowed characters"
+        )
+    return raw
+
+
+def validate_ssh_bastion_host(raw: str | None, *, name: str = "COLAB_SSH_BASTION_HOST") -> str | None:
+    """Validate optional SSH bastion host with canonical strict pattern matching api/terminal.py."""
+    if raw is None or raw == "":
+        return None
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        raise ValueError(f"Invalid {name}: control characters or newlines are not permitted")
+    if any(ch.isspace() for ch in raw):
+        raise ValueError(f"Invalid {name}={raw!r}: whitespace is not permitted")
+    if "%" in raw:
+        raise ValueError(f"Invalid {name}={raw!r}: '%' is not permitted")
+    if raw.startswith("-"):
+        raise ValueError(f"Invalid {name}={raw!r}: leading '-' is not permitted")
+    if not _SSH_BASTION_HOST_RE.match(raw):
+        raise ValueError(
+            f"Invalid {name}={raw!r}: must match ^[A-Za-z0-9][A-Za-z0-9._@-]{{0,127}}$"
+        )
+    return raw
+
+
 @dataclass
 class Settings:
     """Application runtime configuration parsed from environment variables."""
@@ -294,6 +337,8 @@ class Settings:
     auth_plugin: str | None = None
 
     colab_cli_bin: str = "colab"
+    ssh_bastion_host: str | None = None
+    ssh_remote_cli_bin: str | None = None
     http_proxy: str | None = None
     https_proxy: str | None = None
     # Default to CLI's native keyring; only inject PYTHON_KEYRING_BACKEND when explicitly configured!
@@ -366,6 +411,15 @@ class Settings:
             )
         if self.stop_buffer_seconds < 0:
             raise ValueError("stop_buffer_seconds must be >= 0")
+        self.colab_cli_bin = (
+            validate_ssh_option_token(self.colab_cli_bin, name="COLAB_CLI_BIN") or "colab"
+        )
+        self.ssh_bastion_host = validate_ssh_bastion_host(
+            self.ssh_bastion_host, name="COLAB_SSH_BASTION_HOST"
+        )
+        self.ssh_remote_cli_bin = validate_ssh_option_token(
+            self.ssh_remote_cli_bin, name="COLAB_SSH_REMOTE_CLI_BIN"
+        )
 
     @property
     def is_production(self) -> bool:
@@ -606,7 +660,16 @@ class Settings:
                 src.get("COLAB_TRUSTED_PROXIES"), ("127.0.0.1/32", "::1/128")
             ),
             auth_plugin=src.get("COLAB_AUTH_PLUGIN") or None,
-            colab_cli_bin=src.get("COLAB_CLI_BIN", "colab").strip() or "colab",
+            colab_cli_bin=validate_ssh_option_token(
+                src.get("COLAB_CLI_BIN"), name="COLAB_CLI_BIN"
+            )
+            or "colab",
+            ssh_bastion_host=validate_ssh_bastion_host(
+                src.get("COLAB_SSH_BASTION_HOST"), name="COLAB_SSH_BASTION_HOST"
+            ),
+            ssh_remote_cli_bin=validate_ssh_option_token(
+                src.get("COLAB_SSH_REMOTE_CLI_BIN"), name="COLAB_SSH_REMOTE_CLI_BIN"
+            ),
             http_proxy=http_proxy,
             https_proxy=https_proxy,
             keyring_backend=keyring_backend,

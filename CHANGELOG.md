@@ -2,6 +2,22 @@
 
 All notable changes to `colab_easy2use` are documented in this file and grounded directly in git history.
 
+## [2.2.0] - 2026-12-30
+
+### Interactive Web Terminal, SSH / VS Code Remote-SSH & Session Files
+- Added an authenticated per-session **Web Terminal** WebSocket endpoint with strict `Origin` validation, owner isolation, `RUNNING`-session gating, interactive command execution (`pwd`, `ls`, `nvidia-smi`, etc.), terminal `resize` frames, and clean teardown on `exit` or session revocation.
+- Added read-only per-session **SSH & VS Code Remote-SSH** helper info returning properly escaped `ssh_command`, `ssh_config_snippet`, and `vscode_uri` with `COLAB_SSH_BASTION_HOST` / `COLAB_SSH_REMOTE_CLI_BIN` support and zero secret exposure.
+- Added per-session **Files** upload, list, byte-exact download, and delete operations scoped under `/content`, with strict path-traversal / root-deletion rejection (`400`) and cross-owner isolation (`403`).
+
+### Multi-Session Concurrency & Proxy Cookie Pinning
+- Enabled concurrent multi-session GPU execution via `COLAB_MAX_CONCURRENT_SESSIONS` backed by `MultiSlotTunnelRegistry` assigning distinct loopback port slots per session.
+- Exposed `version: "2.2.0"`, `active_sessions`, and `tunnels_by_session` in `GET /api/v1/state`, and added session-scoped `GET /api/v1/recipes?session_id=<id>` with owner authorization.
+- Added per-tool proxy session pinning via `colab_tool_sid_<tool>` (`HttpOnly; SameSite=Lax`) cookie when `?session_id=<id>` is passed, with strict cross-owner denial (`403`).
+
+### Reliability & Guarded Reconciliation
+- Updated `CliColabProvider._build_env()` to default `COLAB_CLI_ASSIGN_RETRIES="0"` and `COLAB_CLI_RETRY_BACKOFF="2"` (honoring explicit environment overrides) so HTTP `503` capacity errors surface cleanly as `CapacityError` without hidden internal retries.
+- Added guarded manual reconciliation for unidentified `CLEANUP_PENDING` sessions (without `provider_id`), verifying empty provider inventory before transitioning to `STOPPED` / `VERIFIED_ABSENT` (`cu_used = 0.0`, `stop_reason = "manual_reconcile_verified_absent"`) and logging an audit event while rejecting untracked active runtimes (`409 untracked_runtime_present`).
+
 ## [2.1.2] — Idle Stale-Lock Sync, Logout Principal Resolution, Admin Guard & Version SSOT
 
 ### Reliability & Security

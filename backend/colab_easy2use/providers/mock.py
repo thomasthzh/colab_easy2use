@@ -8,6 +8,7 @@ import math
 import time
 import uuid
 from collections.abc import Awaitable, Callable
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from ..config import GPU_BY_ID
@@ -74,8 +75,50 @@ class MockColabProvider:
         self._runtimes: dict[str, RuntimeAssignment] = {}
         self._last_billed_ms: dict[str, int] = {}
         self._deployed_recipes: dict[str, set[str]] = {}
+        self._filesystems: dict[str, dict[str, tuple[bytes, int]]] = {}
+        self._dirs: dict[str, set[str]] = {}
         self._tick: int = 0
         self._primary_failed_once: bool = False
+
+    def _seed_virtual_fs(self, provider_id: str, ts: int | None = None) -> None:
+        now = ts if ts is not None else self.clock_ms()
+        self._filesystems.setdefault(provider_id, {})
+        dirs = self._dirs.setdefault(provider_id, {"/content", "/content/colab_easy2use"})
+        dirs.add("/content")
+        dirs.add("/content/colab_easy2use")
+        readme_path = "/content/colab_easy2use/README.txt"
+        self._filesystems[provider_id].setdefault(
+            readme_path,
+            (
+                b"colab_easy2use mock runtime workspace\nVirtual /content filesystem (0 CU).\n",
+                now,
+            ),
+        )
+
+    @staticmethod
+    def _validate_content_path(remote_path: str, *, allow_root: bool = True) -> str:
+        raw = str(remote_path or "")
+        if not raw or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw) or "\\" in raw:
+            raise ConfigError(f"Invalid remote path: {remote_path!r}")
+        if not raw.startswith("/"):
+            raise ConfigError(f"Remote path must start with '/content': {remote_path!r}")
+        if ".." in raw.split("/"):
+            raise ConfigError(f"Path traversal ('..') is forbidden: {remote_path!r}")
+        normalized = str(PurePosixPath(raw))
+        if normalized != "/content" and not normalized.startswith("/content/"):
+            raise ConfigError(f"Remote path must reside under '/content': {remote_path!r}")
+        if not allow_root and normalized == "/content":
+            raise ConfigError("Refusing to delete '/content' root directory")
+        return normalized
+
+    def _ensure_parent_dirs(self, provider_id: str, path: str) -> None:
+        dirs = self._dirs.setdefault(provider_id, {"/content"})
+        parent = PurePosixPath(path).parent
+        while str(parent).startswith("/content"):
+            dirs.add(str(parent))
+            if str(parent) == "/content":
+                break
+            parent = parent.parent
 
     @property
     def active_runtimes(self) -> dict[str, RuntimeAssignment]:
@@ -142,6 +185,7 @@ class MockColabProvider:
         )
         self._runtimes[pid] = rt
         self._last_billed_ms[pid] = ts
+        self._seed_virtual_fs(pid, ts=ts)
         return rt
 
     async def validate_config(self) -> None:
@@ -252,6 +296,7 @@ class MockColabProvider:
         self._runtimes[provider_id] = rt
         self._last_billed_ms[provider_id] = created_ts
         self._deployed_recipes[provider_id] = set()
+        self._seed_virtual_fs(provider_id, ts=created_ts)
         return rt
 
     async def terminate(self, provider_id: str, *, name: str | None = None) -> None:
@@ -282,6 +327,8 @@ class MockColabProvider:
         self._runtimes.pop(target_id, None)
         self._last_billed_ms.pop(target_id, None)
         self._deployed_recipes.pop(target_id, None)
+        self._filesystems.pop(target_id, None)
+        self._dirs.pop(target_id, None)
         self.successful_terminations += 1
 
     async def probe_telemetry(
@@ -495,6 +542,123 @@ class MockColabProvider:
             )
         finally:
             self.simulate_busy = False
+
+    async def list_files(
+        self,
+        provider_id: str,
+        path: str = "/content",
+        *,
+        name: str | None = None,
+    ) -> list[dict[str, Any]]:
+        if provider_id not in self._runtimes:
+            raise NotFoundError(f"Runtime {provider_id} is not active")
+        clean_path = self._validate_content_path(path, allow_root=True)
+        self._seed_virtual_fs(provider_id)
+        dirs = self._dirs.get(provider_id, set())
+        files = self._filesystems.get(provider_id, {})
+        if clean_path not in dirs:
+            raise NotFoundError(f"Remote directory not found: {clean_path}")
+
+        prefix = clean_path.rstrip("/") + "/"
+        entries: dict[str, dict[str, Any]] = {}
+        now = self.clock_ms()
+
+        for d in dirs:
+            if d == clean_path or not d.startswith(prefix):
+                continue
+            rel = d[len(prefix) :]
+            if "/" in rel:
+                continue
+            entries[rel] = {
+                "name": rel,
+                "path": d,
+                "is_dir": True,
+                "size": 0,
+                "mtime_ms": now,
+            }
+
+        for fpath, (blob, mtime_ms) in files.items():
+            if not fpath.startswith(prefix):
+                continue
+            rel = fpath[len(prefix) :]
+            if "/" in rel:
+                continue
+            entries[rel] = {
+                "name": rel,
+                "path": fpath,
+                "is_dir": False,
+                "size": len(blob),
+                "mtime_ms": int(mtime_ms),
+            }
+
+        result = list(entries.values())
+        result.sort(key=lambda x: (0 if x["is_dir"] else 1, x["name"].lower()))
+        return result
+
+    async def upload_file(
+        self,
+        provider_id: str,
+        local_path: Path | str,
+        remote_path: str,
+        *,
+        name: str | None = None,
+    ) -> None:
+        if provider_id not in self._runtimes:
+            raise NotFoundError(f"Runtime {provider_id} is not active")
+        clean_remote = self._validate_content_path(remote_path, allow_root=False)
+        src = Path(local_path)
+        if not src.is_file():
+            raise ConfigError(f"Local file does not exist: {src}")
+        self._seed_virtual_fs(provider_id)
+        self._ensure_parent_dirs(provider_id, clean_remote)
+        ts = self.clock_ms()
+        self._filesystems[provider_id][clean_remote] = (src.read_bytes(), ts)
+
+    async def download_file(
+        self,
+        provider_id: str,
+        remote_path: str,
+        local_path: Path | str,
+        *,
+        name: str | None = None,
+    ) -> bytes | None:
+        if provider_id not in self._runtimes:
+            raise NotFoundError(f"Runtime {provider_id} is not active")
+        clean_remote = self._validate_content_path(remote_path, allow_root=False)
+        self._seed_virtual_fs(provider_id)
+        item = self._filesystems.get(provider_id, {}).get(clean_remote)
+        if item is None:
+            return None
+        blob, _mtime = item
+        dst = Path(local_path)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(blob)
+        return blob
+
+    async def delete_file(
+        self,
+        provider_id: str,
+        remote_path: str,
+        *,
+        name: str | None = None,
+    ) -> None:
+        if provider_id not in self._runtimes:
+            raise NotFoundError(f"Runtime {provider_id} is not active")
+        clean_remote = self._validate_content_path(remote_path, allow_root=False)
+        self._seed_virtual_fs(provider_id)
+        files = self._filesystems.get(provider_id, {})
+        dirs = self._dirs.get(provider_id, set())
+        if clean_remote in files:
+            files.pop(clean_remote, None)
+            return
+        if clean_remote in dirs:
+            prefix = clean_remote.rstrip("/") + "/"
+            for fp in [k for k in files if k.startswith(prefix)]:
+                files.pop(fp, None)
+            for dp in [k for k in dirs if k == clean_remote or k.startswith(prefix)]:
+                dirs.discard(dp)
+            return
+        raise NotFoundError(f"Remote path not found: {clean_remote}")
 
     def build_ssh_tunnel_command(
         self,

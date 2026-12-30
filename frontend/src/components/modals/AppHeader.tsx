@@ -124,7 +124,7 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
               border: '1px solid var(--border-default)',
             }}
           >
-            v2.1
+            v{__APP_VERSION__}
           </span>
         </button>
 

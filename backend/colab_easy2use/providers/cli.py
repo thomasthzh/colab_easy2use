@@ -87,11 +87,14 @@ _SAFE_SUBPROCESS_ENV_KEYS: tuple[str, ...] = (
     "DBUS_SESSION_BUS_ADDRESS",
     "COLAB_CLI_PUBLIC_API",
     "COLAB_CLI_REQUEST_TIMEOUT",
+    "COLAB_CLI_ASSIGN_RETRIES",
+    "COLAB_CLI_RETRY_BACKOFF",
     "NO_PROXY",
     "no_proxy",
 )
 
 _REDACT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s:@]+:[^/\s@]+@"), r"\1REDACTED@"),
     (re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}"), r"\1[REDACTED]"),
     (re.compile(r"ya29\.[0-9A-Za-z._-]+"), "[REDACTED_OAUTH_TOKEN]"),
     (re.compile(r"1//[0-9A-Za-z_-]{12,}"), "[REDACTED_REFRESH_TOKEN]"),
@@ -1820,6 +1823,8 @@ class CliColabProvider:
             val = os.environ.get(key)
             if val is not None:
                 env[key] = val
+        env.setdefault("COLAB_CLI_ASSIGN_RETRIES", "0")
+        env.setdefault("COLAB_CLI_RETRY_BACKOFF", "2")
 
         if self.settings.http_proxy:
             env["HTTP_PROXY"] = self.settings.http_proxy
@@ -2209,31 +2214,208 @@ class CliColabProvider:
         )
         return res
 
+    @staticmethod
+    def _validate_content_path(remote_path: str, *, allow_root: bool = True) -> str:
+        raw = str(remote_path or "")
+        if not raw or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw) or "\\" in raw:
+            raise ConfigError(f"Invalid remote path: {remote_path!r}")
+        if not raw.startswith("/"):
+            raise ConfigError(f"Remote path must start with '/content': {remote_path!r}")
+        raw_parts = raw.split("/")
+        if ".." in raw_parts:
+            raise ConfigError(f"Path traversal ('..') is forbidden: {remote_path!r}")
+        normalized = str(PurePosixPath(raw))
+        if normalized != "/content" and not normalized.startswith("/content/"):
+            raise ConfigError(f"Remote path must reside under '/content': {remote_path!r}")
+        if not allow_root and normalized == "/content":
+            raise ConfigError("Refusing destructive operation on '/content' root directory")
+        return normalized
+
+    @staticmethod
+    def _validate_transfer_path(remote_path: str) -> str:
+        raw = str(remote_path or "")
+        if (
+            not raw
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw)
+            or "\\" in raw
+            or raw.startswith("-")
+        ):
+            raise ConfigError(f"Invalid remote transfer path: {remote_path!r}")
+        if ".." in raw.split("/"):
+            raise ConfigError(f"Path traversal ('..') is forbidden: {remote_path!r}")
+        if raw.startswith("/"):
+            if raw != "/content" and not raw.startswith("/content/"):
+                raise ConfigError(
+                    f"Remote transfer path must reside under '/content': {remote_path!r}"
+                )
+            normalized = str(PurePosixPath(raw))
+            if normalized != "/content" and not normalized.startswith("/content/"):
+                raise ConfigError(
+                    f"Remote transfer path must reside under '/content': {remote_path!r}"
+                )
+            return normalized
+        if raw != "content" and not raw.startswith("content/"):
+            raise ConfigError(
+                f"Remote transfer path must reside under 'content' or '/content': {remote_path!r}"
+            )
+        normalized = str(PurePosixPath(raw))
+        if normalized != "content" and not normalized.startswith("content/"):
+            raise ConfigError(
+                f"Remote transfer path must reside under 'content' or '/content': {remote_path!r}"
+            )
+        return normalized
+
+    @staticmethod
+    def _validate_local_path(local_path: Path | str) -> Path:
+        raw = str(local_path)
+        if (
+            not raw
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw)
+            or raw.startswith("-")
+        ):
+            raise ConfigError(f"Invalid local transfer path: {local_path!r}")
+        abs_path = os.path.abspath(raw)
+        if abs_path.startswith("-"):
+            raise ConfigError(f"Invalid local transfer path: {local_path!r}")
+        return Path(abs_path)
+
+    async def list_files(
+        self,
+        provider_id: str,
+        path: str = "/content",
+        *,
+        name: str | None = None,
+    ) -> list[dict[str, Any]]:
+        clean_path = self._validate_content_path(path, allow_root=True)
+        py_code = (
+            "import json, os, stat, sys\n"
+            f"target = {json.dumps(clean_path)}\n"
+            "real = os.path.realpath(target)\n"
+            "if real != '/content' and not real.startswith('/content/'):\n"
+            "    sys.stderr.write(f'Symlink escape outside /content blocked: {target}\\n')\n"
+            "    sys.exit(3)\n"
+            "if not os.path.isdir(real):\n"
+            "    sys.stderr.write(f'Directory not found: {target}\\n')\n"
+            "    sys.exit(2)\n"
+            "entries = []\n"
+            "with os.scandir(real) as it:\n"
+            "    for e in it:\n"
+            "        try:\n"
+            "            st = e.stat(follow_symlinks=False)\n"
+            "            is_dir = stat.S_ISDIR(st.st_mode)\n"
+            "            size = 0 if is_dir else int(st.st_size)\n"
+            "            mtime_ms = int(st.st_mtime * 1000)\n"
+            "        except OSError:\n"
+            "            continue\n"
+            "        entries.append({'name': e.name, 'path': os.path.join(target, e.name), "
+            "'is_dir': is_dir, 'size': size, 'mtime_ms': mtime_ms})\n"
+            "entries.sort(key=lambda x: (0 if x['is_dir'] else 1, x['name'].lower()))\n"
+            "print(json.dumps(entries))\n"
+        )
+        res = await self.exec_command(
+            provider_id,
+            f"python3 -c {shlex.quote(py_code)}",
+            name=name,
+            timeout_s=30.0,
+        )
+        if res.exit_code != 0:
+            raise classify_cli_error(res.exit_code, res.stdout, res.stderr, action="list_files")
+        raw_out = (res.stdout or "").strip()
+        try:
+            data = json.loads(raw_out)
+        except json.JSONDecodeError as exc:
+            raise ProviderError(
+                f"Remote file listing returned invalid JSON for '{clean_path}'",
+                code="invalid_response",
+                status_code=502,
+                retryable=True,
+                details={"path": clean_path},
+            ) from exc
+        if not isinstance(data, list):
+            raise ProviderError(
+                f"Remote file listing returned unexpected payload type for '{clean_path}'",
+                code="invalid_response",
+                status_code=502,
+                retryable=True,
+                details={"path": clean_path},
+            )
+        normalized_items: list[dict[str, Any]] = []
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            normalized_items.append(
+                {
+                    "name": str(item.get("name", "")),
+                    "path": str(item.get("path", "")),
+                    "is_dir": bool(item.get("is_dir", False)),
+                    "size": int(item.get("size", 0) or 0),
+                    "mtime_ms": int(item.get("mtime_ms", 0) or 0),
+                }
+            )
+        normalized_items.sort(key=lambda x: (0 if x["is_dir"] else 1, x["name"].lower()))
+        return normalized_items
+
     async def upload_file(
-        self, provider_id: str, local_path: Path, remote_path: str, *, name: str | None = None
+        self,
+        provider_id: str,
+        local_path: Path | str,
+        remote_path: str,
+        *,
+        name: str | None = None,
     ) -> None:
-        target = name or provider_id
+        clean_remote = self._validate_transfer_path(remote_path)
+        clean_local = self._validate_local_path(local_path)
+        target = (name or "").strip() or (provider_id or "").strip()
         res = await self._run(
-            ["upload", "--session", target, str(local_path), remote_path],
+            ["upload", "--session", target, str(clean_local), clean_remote],
             action="upload",
-            timeout_s=120.0,
+            timeout_s=180.0,
         )
         if res.exit_code != 0:
             raise classify_cli_error(res.exit_code, res.stdout, res.stderr, action="upload")
 
     async def download_file(
-        self, provider_id: str, remote_path: str, local_path: Path, *, name: str | None = None
+        self,
+        provider_id: str,
+        remote_path: str,
+        local_path: Path | str,
+        *,
+        name: str | None = None,
+        read_bytes: bool = True,
     ) -> bytes | None:
-        target = name or provider_id
-        local_path.parent.mkdir(parents=True, exist_ok=True)
+        clean_remote = self._validate_transfer_path(remote_path)
+        dst = self._validate_local_path(local_path)
+        target = (name or "").strip() or (provider_id or "").strip()
+        dst.parent.mkdir(parents=True, exist_ok=True)
         res = await self._run(
-            ["download", "--session", target, remote_path, str(local_path)],
+            ["download", "--session", target, clean_remote, str(dst)],
             action="download",
-            timeout_s=120.0,
+            timeout_s=180.0,
         )
-        if res.exit_code != 0 or not local_path.is_file():
+        if res.exit_code != 0 or not dst.is_file():
+            with contextlib.suppress(OSError):
+                dst.unlink(missing_ok=True)
             return None
-        return local_path.read_bytes()
+        if not read_bytes:
+            return b""
+        return dst.read_bytes()
+
+    async def delete_file(
+        self,
+        provider_id: str,
+        remote_path: str,
+        *,
+        name: str | None = None,
+    ) -> None:
+        clean_remote = self._validate_content_path(remote_path, allow_root=False)
+        target = (name or "").strip() or (provider_id or "").strip()
+        res = await self._run(
+            ["rm", "--session", target, clean_remote],
+            action="delete_file",
+            timeout_s=30.0,
+        )
+        if res.exit_code != 0:
+            raise classify_cli_error(res.exit_code, res.stdout, res.stderr, action="delete_file")
 
     async def deploy_recipe(
         self,
@@ -2725,6 +2907,14 @@ class CliColabProvider:
         if not cli_bin or not ssh_bin:
             return None
         target = name or provider_id
+        if (
+            not target
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in target)
+            or not self._INTERACTIVE_SSH_TARGET_RE.match(target)
+        ):
+            raise ConfigError(f"Invalid SSH tunnel target: {target!r}")
+        if "%" in cli_bin or any(ord(ch) < 32 or ord(ch) == 127 for ch in cli_bin):
+            raise ConfigError(f"Resolved colab_cli_bin contains disallowed characters: {cli_bin!r}")
         # `--colab-internal-mode cmd` resolves an existing session ONLY (never auto-creates a paid GPU!)
         proxy_cmd = (
             f"{shlex.quote(cli_bin)} ssh --proxy-mode --colab-internal-mode cmd "
@@ -2748,3 +2938,47 @@ class CliColabProvider:
             argv.extend(["-L", f"127.0.0.1:{local_port}:127.0.0.1:{remote_port}"])
         argv.append("root@colab-runtime")
         return argv
+
+    _INTERACTIVE_SSH_TARGET_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+    def build_interactive_ssh_argv(self, target: str) -> list[str]:
+        """Build interactive PTY SSH argv aligned with google-colab-cli 0.8.1 proxy-mode."""
+        raw_target = target or ""
+        if (
+            not raw_target
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_target)
+            or not self._INTERACTIVE_SSH_TARGET_RE.match(raw_target)
+        ):
+            raise ConfigError(f"Invalid interactive SSH target: {target!r}")
+        raw_cli_bin = self.settings.colab_cli_bin or ""
+        if (
+            not raw_cli_bin
+            or "%" in raw_cli_bin
+            or "\r" in raw_cli_bin
+            or "\n" in raw_cli_bin
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_cli_bin)
+        ):
+            raise ConfigError(f"Invalid colab_cli_bin for interactive SSH: {raw_cli_bin!r}")
+        ssh_bin = shutil.which("ssh") or "ssh"
+        cli_bin = shutil.which(raw_cli_bin) or raw_cli_bin
+        if "%" in cli_bin or any(ord(ch) < 32 or ord(ch) == 127 for ch in cli_bin):
+            raise ConfigError(f"Resolved colab_cli_bin contains disallowed characters: {cli_bin!r}")
+        proxy_cmd = (
+            f"{shlex.quote(cli_bin)} ssh --proxy-mode --colab-internal-mode cmd "
+            f"--session {shlex.quote(raw_target)}"
+        )
+        return [
+            ssh_bin,
+            "-tt",
+            "-o",
+            "StrictHostKeyChecking=accept-new",
+            "-o",
+            "ServerAliveInterval=15",
+            "-o",
+            "ServerAliveCountMax=3",
+            "-o",
+            "ConnectTimeout=10",
+            "-o",
+            f"ProxyCommand={proxy_cmd}",
+            "root@colab-runtime",
+        ]

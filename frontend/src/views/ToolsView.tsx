@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ExternalLink,
   MoreHorizontal,
@@ -20,22 +20,36 @@ interface ToolsViewProps {
   overview: OverviewState;
   lang: Lang;
   selectedGpu: AcceleratorId;
+  targetSessionId?: string | null;
+  onTargetSessionChange?: (id: string | null) => void;
   onSelectGpu: (gpu: AcceleratorId) => void;
   onRequestStartGpu: (gpu: AcceleratorId) => void;
   onRequestStopSession: (session: SessionRecord) => void;
   onRefreshState: (force?: boolean) => Promise<void>;
 }
 
+const ACTIVE_STATUS_SET = new Set(['STARTING', 'RUNNING', 'STOPPING', 'CLEANUP_PENDING']);
+
+function withSessionId(href: string, sessionId: string | null | undefined): string {
+  if (!sessionId) return href;
+  const sep = href.includes('?') ? '&' : '?';
+  return `${href}${sep}session_id=${encodeURIComponent(sessionId)}`;
+}
+
 /**
  * Workspace Tools View (Blueprint Section 5.5):
  * - 36px live telemetry + quick-stop top bar when a GPU is active.
+ * - Multi-session target GPU picker when >= 2 RUNNING sessions exist.
+ * - Honest STARTING banner disabling GPU deploys while provisioning.
  * - Primary button flips to "Open UI" once status is ready/running; Redeploy moves into overflow menu.
- * - Stores pendingToolId in experimentDraftStore when no RUNNING GPU exists so launch flows straight back.
+ * - Stores pendingToolId in experimentDraftStore when no RUNNING/STARTING GPU exists so launch flows straight back.
  */
 export const ToolsView: React.FC<ToolsViewProps> = ({
   overview,
   lang,
   selectedGpu,
+  targetSessionId = null,
+  onTargetSessionChange,
   onRequestStartGpu,
   onRequestStopSession,
   onRefreshState,
@@ -55,16 +69,100 @@ export const ToolsView: React.FC<ToolsViewProps> = ({
   const [deploying, setDeploying] = useState(false);
   const [deployError, setDeployError] = useState<string | null>(null);
 
-  const activeSession = overview.active_session;
-  const isRunning = activeSession?.status.toUpperCase() === 'RUNNING';
+  const [localTargetId, setLocalTargetId] = useState<string | null>(null);
+
+  const activeManaged = useMemo(() => {
+    const raw =
+      overview.active_sessions ??
+      overview.sessions.filter(
+        (s) => !s.external_unmanaged && ACTIVE_STATUS_SET.has(s.status.toUpperCase())
+      );
+    const seen = new Set<string>();
+    const out: SessionRecord[] = [];
+    for (const s of raw) {
+      if (!s || s.external_unmanaged || !ACTIVE_STATUS_SET.has(s.status.toUpperCase())) continue;
+      if (seen.has(s.id)) continue;
+      seen.add(s.id);
+      out.push(s);
+    }
+    if (
+      out.length === 0 &&
+      overview.active_session &&
+      !overview.active_session.external_unmanaged &&
+      ACTIVE_STATUS_SET.has(overview.active_session.status.toUpperCase())
+    ) {
+      out.push(overview.active_session);
+    }
+    return out;
+  }, [overview.active_sessions, overview.sessions, overview.active_session]);
+
+  const runningSessions = useMemo(
+    () => activeManaged.filter((s) => s.status.toUpperCase() === 'RUNNING'),
+    [activeManaged]
+  );
+  const startingSessions = useMemo(
+    () => activeManaged.filter((s) => s.status.toUpperCase() === 'STARTING'),
+    [activeManaged]
+  );
+
+  const effectiveTargetId = targetSessionId ?? localTargetId;
+  const targetSession = useMemo(() => {
+    if (runningSessions.length > 0) {
+      return runningSessions.find((s) => s.id === effectiveTargetId) ?? runningSessions[0]!;
+    }
+    return activeManaged[0] ?? overview.active_session ?? null;
+  }, [runningSessions, effectiveTargetId, activeManaged, overview.active_session]);
+
+  const activeSession = targetSession;
+  const isRunning = runningSessions.length > 0 && targetSession?.status.toUpperCase() === 'RUNNING';
+  const isProvisioningOnly = runningSessions.length === 0 && startingSessions.length > 0;
   const activeGpuSpec = activeSession
     ? overview.accelerators.find((g) => g.id === activeSession.accelerator)
     : null;
   const activeUsableGib = activeGpuSpec?.usable_vram_gib ?? activeGpuSpec?.vram_gb ?? null;
 
+  const [scopedRecipes, setScopedRecipes] = useState<{
+    sessionId: string;
+    items: RecipeItem[];
+  } | null>(null);
+
+  const primaryActiveId = overview.active_session?.id ?? null;
+  const targetId = targetSession?.id ?? null;
+  const needsScopedRecipes = Boolean(targetId && targetId !== primaryActiveId);
+
+  useEffect(() => {
+    if (!needsScopedRecipes || !targetId) {
+      setScopedRecipes(null);
+      return;
+    }
+    const ctrl = new AbortController();
+    fetch(`/api/v1/recipes?session_id=${encodeURIComponent(targetId)}`, {
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json' },
+      signal: ctrl.signal,
+    })
+      .then((res) => (res.ok ? res.json() : Promise.reject(new Error(`HTTP ${res.status}`))))
+      .then((body: { items?: RecipeItem[] }) => {
+        if (ctrl.signal.aborted) return;
+        if (Array.isArray(body?.items)) {
+          setScopedRecipes({ sessionId: targetId, items: body.items });
+        }
+      })
+      .catch(() => {
+        if (!ctrl.signal.aborted) setScopedRecipes(null);
+      });
+    return () => ctrl.abort();
+  }, [needsScopedRecipes, targetId, targetSession?.status, targetSession?.accelerator]);
+
+  const effectiveRecipes = needsScopedRecipes
+    ? scopedRecipes?.sessionId === targetId
+      ? scopedRecipes.items
+      : []
+    : overview.recipes;
+
   const filteredRecipes = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return overview.recipes.filter((r) => {
+    return effectiveRecipes.filter((r) => {
       if (category !== 'all') {
         if (category === 'ops') {
           if (r.category !== 'ops' && r.category !== 'notebook') return false;
@@ -80,11 +178,12 @@ export const ToolsView: React.FC<ToolsViewProps> = ({
         r.proxy_path.toLowerCase().includes(q)
       );
     });
-  }, [overview.recipes, category, query]);
+  }, [effectiveRecipes, category, query]);
 
   const handleDeployClick = (recipe: RecipeItem) => {
     setOpenMenuId(null);
     if (recipe.requires_gpu && !isRunning) {
+      if (isProvisioningOnly) return;
       experimentDraftStore.setPendingTool(recipe.id);
       onRequestStartGpu(selectedGpu);
       return;
@@ -159,45 +258,76 @@ export const ToolsView: React.FC<ToolsViewProps> = ({
   return (
     <div className="space-y-4">
       {/* 36px Embedded Telemetry + Stop Bar when GPU Active */}
-      {activeSession &&
-        ['STARTING', 'RUNNING', 'STOPPING', 'CLEANUP_PENDING'].includes(
-          activeSession.status.toUpperCase()
-        ) && (
-          <div
-            data-testid="tools-telemetry-bar"
-            style={{
-              minHeight: 'var(--telemetry-bar-h, 36px)',
-              backgroundColor: 'var(--bg-surface)',
-              border: '1px solid var(--border-default)',
-              borderRadius: 'var(--radius-control)',
-            }}
-            className="px-3 py-1 flex flex-wrap items-center justify-between gap-2 text-xs"
-          >
-            <div className="flex items-center gap-3 tabular-nums">
-              <span className={`lab-dot ${overview.mock_mode ? 'lab-dot-sim' : 'lab-dot-active'}`} />
+      {activeSession && ACTIVE_STATUS_SET.has(activeSession.status.toUpperCase()) && (
+        <div
+          data-testid="tools-telemetry-bar"
+          style={{
+            minHeight: 'var(--telemetry-bar-h, 36px)',
+            backgroundColor: 'var(--bg-surface)',
+            border: '1px solid var(--border-default)',
+            borderRadius: 'var(--radius-control)',
+          }}
+          className="px-3 py-1 flex flex-wrap items-center justify-between gap-2 text-xs"
+        >
+          <div className="flex flex-wrap items-center gap-3 tabular-nums">
+            <span className={`lab-dot ${overview.mock_mode ? 'lab-dot-sim' : 'lab-dot-active'}`} />
+            {runningSessions.length >= 2 ? (
+              <label className="inline-flex items-center gap-1.5">
+                <span className="text-lab-muted">{isZh ? '目标 GPU' : 'Target GPU'}</span>
+                <select
+                  value={activeSession.id}
+                  data-testid="tools-target-session-select"
+                  onChange={(e) => {
+                    const nextId = e.target.value;
+                    setLocalTargetId(nextId);
+                    onTargetSessionChange?.(nextId);
+                  }}
+                  className="lab-input py-0.5 px-2 min-h-7 text-xs font-semibold"
+                >
+                  {runningSessions.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.accelerator} · {s.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            ) : (
               <span className="font-semibold text-lab-primary">
-                {activeSession.accelerator} · {activeSession.status}
+                {activeSession.accelerator} · {activeSession.name} · {activeSession.status}
               </span>
-              <span className="text-lab-secondary">
-                {formatCuDisplay(activeSession.rate_per_hour)} CU/h
+            )}
+            <span className="text-lab-secondary">
+              {formatCuDisplay(activeSession.rate_per_hour)} CU/h
+            </span>
+            {activeSession.vram_used_mb !== null && activeSession.vram_total_mb !== null && (
+              <span className="text-lab-muted">
+                VRAM {(activeSession.vram_used_mb / 1024).toFixed(1)} /{' '}
+                {(activeSession.vram_total_mb / 1024).toFixed(1)} GiB
               </span>
-              {activeSession.vram_used_mb !== null && activeSession.vram_total_mb !== null && (
-                <span className="text-lab-muted">
-                  VRAM {(activeSession.vram_used_mb / 1024).toFixed(1)} /{' '}
-                  {(activeSession.vram_total_mb / 1024).toFixed(1)} GiB
-                </span>
-              )}
-            </div>
-            <button
-              type="button"
-              onClick={() => onRequestStopSession(activeSession)}
-              className="lab-btn lab-btn-danger min-h-7 px-2.5 text-xs"
-            >
-              <OctagonAlert className="w-3.5 h-3.5" />
-              <span>{isZh ? '停止实例' : 'Stop GPU'}</span>
-            </button>
+            )}
           </div>
-        )}
+          <button
+            type="button"
+            onClick={() => onRequestStopSession(activeSession)}
+            className="lab-btn lab-btn-danger min-h-7 px-2.5 text-xs"
+          >
+            <OctagonAlert className="w-3.5 h-3.5" />
+            <span>{isZh ? '停止实例' : 'Stop GPU'}</span>
+          </button>
+        </div>
+      )}
+
+      {isProvisioningOnly && (
+        <div
+          role="status"
+          data-testid="tools-provisioning-banner"
+          className="lab-alert lab-alert-notice text-xs"
+        >
+          {isZh
+            ? '实例正在申请卡位中，就绪后即可部署工具'
+            : 'Instance is provisioning; tools unlock when RUNNING'}
+        </div>
+      )}
 
       {draft.compiled && (
         <div
@@ -356,8 +486,10 @@ export const ToolsView: React.FC<ToolsViewProps> = ({
           const isMarimo = recipe.id === 'marimo';
           const marimoQuery = draft.compiled?.marimo_query ?? '';
           const marimoQueryStr = marimoQuery.includes('?') ? marimoQuery.slice(marimoQuery.indexOf('?')) : '';
-          const loraHref = `/marimo/lora/${marimoQueryStr}`;
-          const diffHref = `/marimo/diffusion/${marimoQueryStr}`;
+          const sidForLink = recipe.requires_gpu && isRunning ? activeSession?.id : null;
+          const loraHref = withSessionId(`/marimo/lora/${marimoQueryStr}`, sidForLink);
+          const diffHref = withSessionId(`/marimo/diffusion/${marimoQueryStr}`, sidForLink);
+          const toolHref = withSessionId(recipe.proxy_path, sidForLink);
           const fitBadge =
             recipe.vram_fit === 'fits'
               ? 'lab-badge-live'
@@ -446,7 +578,7 @@ export const ToolsView: React.FC<ToolsViewProps> = ({
                       </div>
                     ) : (
                       <a
-                        href={recipe.proxy_path}
+                        href={toolHref}
                         target="_blank"
                         rel="noopener noreferrer"
                         data-testid={`tool-open-${recipe.id}`}
@@ -489,7 +621,7 @@ export const ToolsView: React.FC<ToolsViewProps> = ({
                 ) : (
                   <button
                     type="button"
-                    disabled={isDeploying}
+                    disabled={isDeploying || (recipe.requires_gpu && isProvisioningOnly)}
                     onClick={() => handleDeployClick(recipe)}
                     data-testid={`tool-deploy-${recipe.id}`}
                     className="lab-btn lab-btn-secondary w-full"
@@ -508,9 +640,13 @@ export const ToolsView: React.FC<ToolsViewProps> = ({
                             ? isZh
                               ? '一键部署'
                               : 'Deploy Tool'
-                            : isZh
-                              ? '先启动 GPU 再部署'
-                              : 'Start GPU to Deploy'}
+                            : isProvisioningOnly
+                              ? isZh
+                                ? '申请卡位中…'
+                                : 'Provisioning…'
+                              : isZh
+                                ? '先启动 GPU 再部署'
+                                : 'Start GPU to Deploy'}
                     </span>
                   </button>
                 )}

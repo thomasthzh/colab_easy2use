@@ -39,6 +39,7 @@ from .services.recipes import RecipeService
 from .services.scheduler import BatchSchedulerService
 from .services.sessions import SessionService
 from .services.telemetry import TelemetryService
+from .services.terminal import TerminalSessionManager
 from .services.tunnels import TunnelService
 from .services.usage_cache import UsageCache
 from .services.watchdog import WatchdogService
@@ -194,6 +195,7 @@ class AppState:
     usage_cache: UsageCache | None = None
     policy_engine: PolicyEngine | None = None
     connections: ActiveConnectionRegistry | None = None
+    terminal_manager: TerminalSessionManager = field(default_factory=TerminalSessionManager)
     forecast: ForecastService | None = None
     notification_sink: CompositeNotificationSink | None = None
     outbox_dispatcher: CoreOutboxDispatcher | None = None
@@ -472,8 +474,11 @@ class AppState:
                 timeout=_rem(0.35),
             )
 
-        # Close active WS/SSE connections & SSH tunnels concurrently
-        io_coros: list[Any] = [self.tunnels.close_all(reason="shutdown")]
+        # Close active WS/SSE connections, terminals & SSH tunnels concurrently
+        io_coros: list[Any] = [
+            self.tunnels.close_all(reason="shutdown"),
+            self.terminal_manager.close_all(),
+        ]
         if self.connections is not None:
             io_coros.append(self.connections.close_all())
         with contextlib.suppress(asyncio.TimeoutError, Exception):
@@ -976,6 +981,7 @@ def create_app_state(
         expose_account_balance_to_users=cfg.expose_account_balance_to_users
     )
     connections = ActiveConnectionRegistry()
+    terminal_manager = TerminalSessionManager()
     budget = BudgetService(
         db,
         repos,
@@ -1006,6 +1012,7 @@ def create_app_state(
     watchdog.bind_usage_cache(usage_cache)
     recipes.bind_sessions(sessions)
     sessions.bind_connections(connections)
+    sessions.bind_terminal_manager(terminal_manager)
     sessions.bind_usage_cache(usage_cache)
 
     scheduler = BatchSchedulerService(cfg, repos, active_provider, sessions, events)
@@ -1047,6 +1054,7 @@ def create_app_state(
         usage_cache=usage_cache,
         policy_engine=policy_engine,
         connections=connections,
+        terminal_manager=terminal_manager,
         forecast=forecast,
         notification_sink=notification_sink,
         outbox_dispatcher=outbox_dispatcher,

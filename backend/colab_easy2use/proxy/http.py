@@ -378,7 +378,12 @@ def _is_blocked_cookie_name(cookie_name: str, blocked_cookies: set[str]) -> bool
     lower_name = cookie_name.lower()
     if cookie_name in blocked_cookies or lower_name in {b.lower() for b in blocked_cookies}:
         return True
-    if lower_name.startswith("__host-") or lower_name.startswith("__secure-") or lower_name.startswith("colab_easy2use"):
+    if (
+        lower_name.startswith("__host-")
+        or lower_name.startswith("__secure-")
+        or lower_name.startswith("colab_easy2use")
+        or lower_name.startswith("colab_tool_sid_")
+    ):
         return True
     return False
 

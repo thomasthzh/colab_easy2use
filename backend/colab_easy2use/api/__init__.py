@@ -12,13 +12,17 @@ from .overview import router as overview_router
 from .proxy import router as proxy_router
 from .quotas import router as quotas_router
 from .recipes import router as recipes_router
+from .session_files import router as session_files_router
 from .sessions import router as sessions_router
 from .settings import router as settings_router
+from .terminal import router as terminal_router
 
 ALL_ROUTERS = (
     health_router,
     overview_router,
     sessions_router,
+    terminal_router,
+    session_files_router,
     operations_router,
     quotas_router,
     admin_router,
@@ -46,6 +50,8 @@ __all__ = [
     "proxy_router",
     "quotas_router",
     "recipes_router",
+    "session_files_router",
     "sessions_router",
     "settings_router",
+    "terminal_router",
 ]

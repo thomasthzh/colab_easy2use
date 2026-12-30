@@ -6,7 +6,7 @@
 **先理解，再计算；每一次算力消费，都有明确的实验理由。**  
 **自托管 Google Colab 可视化控制平面、零算力消耗（0-CU）AI 学习实验室与整数 μCU 算力成本规划工作台。**
 
-`Version: 2.1.2` · `License: MIT` · `Python 3.12+` · `React 19 + Vite + Tailwind v4` · `Zero External CDN`
+`Version: 2.2.0` · `License: MIT` · `Python 3.12+` · `React 19 + Vite + Tailwind v4` · `Zero External CDN`
 
 ---
 
@@ -93,6 +93,11 @@ Open **`http://127.0.0.1:8000`** in your browser (`Ctrl+K` / `⌘K` opens the Co
    - SQLite-backed job queue (`lora_finetune`, `comfy_batch`, `hf_download`, `custom_python`) with exact 13 persisted states, SHA-256 immutable dataset snapshot binding (`dataset_snapshots`), redacted SSE/incremental log streaming, and **Auto-Stop GPU When Queue Drains**.
 6. **0-CU AI Learning Studio & Visual Dataset Studio**
    - Interactive heterogeneous LoRA/rsLoRA lab (`Qwen2.5-7B = 7,615,616,512` exact integer params across 6 canonical models), GiB-calibrated FP32/FP16/BF16/FP8/INT8/NF4/Q4_K_M VRAM & 1% outlier simulator, VP log-SNR DDIM & Wan2.1 video lab, and strict line-by-line Alpaca/ShareGPT/JSONL visual dataset editor — all verified by **58 cross-language Golden Math scenarios**.
+7. **Interactive Web Terminal, SSH / VS Code Remote-SSH & Session Files (`v2.2.0`)**
+   - **Web Terminal**: Authenticated per-session WebSocket terminal (`Origin`-checked, owner-isolated, `RUNNING`-gated) supporting interactive shell commands (`pwd`, `ls`, `nvidia-smi`), resize frames, and clean teardown on `exit` or revocation.
+   - **SSH & VS Code Remote-SSH**: Read-only connection helper generating escaped `ssh_command`, `ssh_config_snippet`, and `vscode_uri` using optional `COLAB_SSH_BASTION_HOST` (e.g. `bastion.example`) and `COLAB_SSH_REMOTE_CLI_BIN` (e.g. `colab`), with zero secrets exposed.
+   - **Session Files Upload & Browse**: Per-session upload, directory listing, byte-exact download, and delete under `/content` with strict path-traversal protection (`400`) and cross-owner isolation (`403`).
+   - **Multi-Session Concurrency & Proxy Pinning**: Run multiple concurrent GPU sessions via `COLAB_MAX_CONCURRENT_SESSIONS`, each assigned distinct loopback port slots in `MultiSlotTunnelRegistry`. `GET /api/v1/state` exposes `active_sessions` and `tunnels_by_session`; `GET /api/v1/recipes?session_id=<id>` scopes recipes per session; proxied tool URLs accepting `?session_id=<id>` pin access via `colab_tool_sid_<tool>` (`HttpOnly; SameSite=Lax`) with cross-owner denial (`403`).
 
 ---
 
@@ -163,7 +168,9 @@ colab-easy2use ops verify-backup ~/.colab_easy2use/backups/L2_<epoch>/manifest.j
 | `COLAB_SESSION_SECRET` | *(random in dev)* | Required (`>= 32` bytes) in `production` or non-mock authenticated deployments |
 | `COLAB_PUBLIC_ORIGIN` | *(unset)* | Strict `https://<host>` origin (required in `production`) |
 | `COLAB_EXPOSE_ACCOUNT_BALANCE_TO_USERS` | `0` | Keep `0` to redact global CU balance from non-admin users |
-| `COLAB_MAX_CONCURRENT_SESSIONS` | `1` | Atomic global concurrent GPU session cap |
+| `COLAB_MAX_CONCURRENT_SESSIONS` | `1` | Atomic global concurrent GPU session cap (distinct loopback tunnel slots via `MultiSlotTunnelRegistry`) |
+| `COLAB_SSH_BASTION_HOST` | *(unset)* | Optional SSH bastion host (e.g. `bastion.example`) used for generated SSH / VS Code Remote-SSH snippets |
+| `COLAB_SSH_REMOTE_CLI_BIN` | *(unset)* | Optional remote CLI binary path/name (e.g. `colab`) used in bastion SSH proxy commands |
 | `COLAB_DAILY_CU_CAP` / `COLAB_SESSION_CU_CAP` | `100.0` / `40.0` | Atomic daily & per-session CU caps (`none` to disable) |
 | `COLAB_OWNER_FLOOR_CU` | *(unset / `None`)* | Optional shared-account balance floor protecting owner headroom from non-admin starts (zero numeric leakage to non-admins) |
 | `COLAB_STOP_BUFFER_SECONDS` | `90` | Unified non-guarantee release risk buffer (seconds) |

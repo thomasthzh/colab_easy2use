@@ -30,6 +30,9 @@ const QueueView = lazy(() => import('./views/QueueView'));
 const AnalyticsView = lazy(() => import('./views/AnalyticsView'));
 const AdminFleetView = lazy(() => import('./views/AdminFleetView'));
 const TokenLoginView = lazy(() => import('./components/TokenLoginView'));
+const RemoteTerminalModal = lazy(() => import('./components/RemoteTerminalModal'));
+const SshConnectModal = lazy(() => import('./components/SshConnectModal'));
+const SessionFilesModal = lazy(() => import('./components/SessionFilesModal'));
 const LearnView = lazy(() =>
   import('./views/LearnView').then((mod) => {
     const m = mod as unknown as {
@@ -67,6 +70,10 @@ export const App: React.FC = () => {
   const [unlockingBusy, setUnlockingBusy] = useState(false);
   const [syncingState, setSyncingState] = useState(false);
   const [inspectJobId, setInspectJobId] = useState<string | null>(null);
+  const [terminalSession, setTerminalSession] = useState<SessionRecord | null>(null);
+  const [sshSession, setSshSession] = useState<SessionRecord | null>(null);
+  const [filesSession, setFilesSession] = useState<SessionRecord | null>(null);
+  const [targetToolSessionId, setTargetToolSessionId] = useState<string | null>(null);
   const sseRef = useRef<ReturnType<typeof createSseClient> | null>(null);
 
   const isZh = prefs.lang === 'zh';
@@ -79,6 +86,16 @@ export const App: React.FC = () => {
   // Strict capability normalization (BP-FE-BLK-03): ZERO inferred fallback
   const canStopAll = user.capabilities?.stop_all_gpu === true;
   const activeSession = overview.active_session;
+  const activeList = overview.active_sessions ?? [];
+  const ac = activeList.length;
+  const barSession =
+    ac > 1 && activeSession
+      ? {
+          ...activeSession,
+          accelerator: `${activeSession.accelerator} (${ac})`,
+          rate_per_hour: activeList.reduce((s, x) => s + (x.rate_per_hour || 0), 0),
+        }
+      : activeSession;
   const hasActiveGpu = Boolean(
     activeSession &&
       ['STARTING', 'RUNNING', 'STOPPING', 'CLEANUP_PENDING'].includes(
@@ -370,17 +387,17 @@ export const App: React.FC = () => {
           </div>
         )}
 
-        {prefs.route === '/learn' && hasActiveGpu && activeSession && (
+        {prefs.route === '/learn' && hasActiveGpu && activeSession && barSession && (
           <LiveBillingBar
             variant="learn-banner"
             lang={prefs.lang}
-            session={activeSession}
+            session={barSession}
             stopLabel={t('shell.liveBillingStopBtn')}
             mockMode={overview.mock_mode}
             stoppingBusy={stoppingBusy}
             learnBannerText={t('lab.bgBillingBanner', {
-              gpu: activeSession.accelerator,
-              rate: activeSession.rate_per_hour.toFixed(2),
+              gpu: barSession.accelerator,
+              rate: barSession.rate_per_hour.toFixed(2),
             })}
             onRequestStop={() => setStopTarget(activeSession)}
           />
@@ -405,6 +422,13 @@ export const App: React.FC = () => {
                   onNavigate={navigate}
                   onRequestStopSession={(s) => setStopTarget(s)}
                   onRefreshState={handleRefresh}
+                  onOpenTerminal={setTerminalSession}
+                  onOpenSsh={setSshSession}
+                  onOpenFiles={setFilesSession}
+                  onOpenTools={(s) => {
+                    setTargetToolSessionId(s.id);
+                    navigate('/tools');
+                  }}
                   externalStartGpuRequest={startGpuRequest}
                   onConsumedStartGpuRequest={() => setStartGpuRequest(null)}
                 />
@@ -433,6 +457,8 @@ export const App: React.FC = () => {
                   overview={overview}
                   lang={prefs.lang}
                   selectedGpu={prefs.selectedAccelerator}
+                  targetSessionId={targetToolSessionId}
+                  onTargetSessionChange={setTargetToolSessionId}
                   onSelectGpu={(g) => uiPrefsStore.setSelectedAccelerator(g)}
                   onRequestStartGpu={requestStartGpu}
                   onRequestStopSession={(s) => setStopTarget(s)}
@@ -504,7 +530,7 @@ export const App: React.FC = () => {
         <LiveBillingBar
           variant="mobile-dock"
           lang={prefs.lang}
-          session={activeSession}
+          session={barSession}
           stopLabel={t('shell.liveBillingStopBtn')}
           mockMode={overview.mock_mode}
           stoppingBusy={stoppingBusy}
@@ -588,6 +614,32 @@ export const App: React.FC = () => {
           })
         }
       />
+      <Suspense fallback={null}>
+        {terminalSession && (
+          <RemoteTerminalModal
+            open
+            session={terminalSession}
+            lang={prefs.lang}
+            onClose={() => setTerminalSession(null)}
+          />
+        )}
+        {sshSession && (
+          <SshConnectModal
+            open
+            session={sshSession}
+            lang={prefs.lang}
+            onClose={() => setSshSession(null)}
+          />
+        )}
+        {filesSession && (
+          <SessionFilesModal
+            open
+            session={filesSession}
+            lang={prefs.lang}
+            onClose={() => setFilesSession(null)}
+          />
+        )}
+      </Suspense>
     </>
   );
 };
